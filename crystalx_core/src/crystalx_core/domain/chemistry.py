@@ -305,11 +305,37 @@ class ChemicalPrior:
     """Optional user-declared composition, kept separate from the ``.ins`` SFAC list so that an
     override of the file's own composition is always visible as an override."""
 
+    amino_acid_hand: str | None = None
+    """Optional declared amino-acid configuration (``'L'`` or ``'D'``) for stereochemical hand checks."""
+
+    chiv_specs: tuple[object, ...] = ()
+    """Optional :class:`crystalx_core.domain.chirality.ChivStereoSpec` items."""
+
+    stereo_fragments: tuple[object, ...] = ()
+    """Optional :class:`crystalx_core.domain.chirality.StereoFragmentSpec` 3D reference fragments."""
+
     extras: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.amino_acid_hand is not None and self.amino_acid_hand not in ("L", "D"):
+            raise ValueError(
+                f"amino_acid_hand must be 'L', 'D', or None, got {self.amino_acid_hand!r}"
+            )
 
     @property
     def metal_elements(self) -> tuple[str, ...]:
         return tuple(m.element for m in self.metals)
+
+    @property
+    def has_stereochemical_hand_prior(self) -> bool:
+        """True when the prior supplies actionable 3D stereochemical hand info (not just enantiopure=True)."""
+        if self.amino_acid_hand in ("L", "D"):
+            return True
+        if self.chiv_specs or self.stereo_fragments:
+            return True
+        if self.is_peptide_like and self.enantiopure is not False:
+            return True
+        return False
 
     def is_enantiopure(self) -> tuple[bool, str]:
         """Resolve :attr:`enantiopure`, returning the verdict and the reason for it.
@@ -322,6 +348,8 @@ class ChemicalPrior:
             return True, "the crystallographer declared the material enantiopure"
         if self.enantiopure is False:
             return False, "the crystallographer declared the material racemic or meso"
+        if self.amino_acid_hand in ("L", "D"):
+            return True, f"the crystallographer declared {self.amino_acid_hand}-amino-acid handedness"
         if self.is_peptide_like:
             return True, (
                 "the system was declared peptide-like, and peptides are built from L-amino acids, "

@@ -101,7 +101,7 @@ class AppleSiliconBackend:
         predictions,observations,_=self._run_protocol(request,used,enforce_element_coverage=False)
         return predictions,observations
 
-    def _run_protocol(self, request, used, *, enforce_element_coverage):
+    def _forward_inputs(self, request, used):
         import torch
         from .ops import radius_graph_with_diagnostics
 
@@ -137,6 +137,32 @@ class AppleSiliconBackend:
             raise ValueError("Coincident float32 positions require explicit caller deduplication")
         pos = cpu_pos.to(used.value)
         batch = torch.zeros_like(z)
+        return model,z,pos,batch,diagnostics
+
+    def predict_hydrogen_counts(self, request, *, device):
+        """Single upstream forward, ASU mask and softmax over all hydrogen counts."""
+        import torch
+        used = select_device(device, allow_cpu_fallback=False).used
+        if self.shape.num_classes != 8:
+            raise ValueError("Hydrogen prediction requires the eight-class checkpoint")
+        model,z,pos,batch,diagnostics = self._forward_inputs(request,used)
+        if int(max(request.atomic_numbers)) >= self.shape.max_z:
+            raise ValueError("Hydrogen input descriptor exceeds embedding range")
+        count = request.main_site_count or len(request.site_ids)
+        with torch.inference_mode():
+            logits = model(z,pos,batch)[:count]
+            if logits.shape != (count,8) or not bool(torch.isfinite(logits).all().item()):
+                raise ValueError("Invalid hydrogen logits")
+            probability = torch.softmax(logits,dim=-1).cpu()
+        return {"site_ids":request.site_ids[:count],"counts":probability.argmax(dim=1).tolist(),
+                "probabilities":probability.tolist(),"device":used.value,"weights_sha256":self.weights_sha256,
+                "forward_passes":1,"operator_cpu_fallback":False,
+                "max_truncated_nodes":max((d.truncated_nodes for d in diagnostics),default=0)}
+
+    def _run_protocol(self, request, used, *, enforce_element_coverage):
+        import torch
+        model,z,pos,batch,diagnostics = self._forward_inputs(request,used)
+        cfg = self.shape
         candidates = tuple(sorted(request.candidate_atomic_numbers or set(request.atomic_numbers)))
         if len(candidates) < 2:
             raise ValueError("Provide at least two candidate elements to retain a runner-up")

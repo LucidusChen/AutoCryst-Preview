@@ -1,0 +1,42 @@
+[project]
+name = "crystalx-workbench"
+version = "0.7.0"
+description = "Interactive scientific single-crystal XRD structure solution, neural phasing, iterative reconstruction, and checkCIF workbench."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "crystalx-core",
+    "crystalx-engine-apple-silicon",
+    "crystalx-native-tools",
+    "crystalx-api",
+]
+
+[project.optional-dependencies]
+geo = ["gemmi>=0.7.0", "scipy>=1.11.0"]
+ml = ["torch>=2.2.0"]
+dev = ["pytest>=8.0", "httpx>=0.27.0"]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+    "crystalx_core",
+    "crystalx_engine_apple_silicon",
+    "crystalx_native_tools",
+    "crystalx_api",
+]
+
+[tool.uv.sources]
+crystalx-core = { workspace = true }
+crystalx-engine-apple-silicon = { workspace = true }
+crystalx-native-tools = { workspace = true }
+crystalx-api = { workspace = true }
+
+[tool.pytest.ini_options]
+markers = [
+    "mps: requires a real available Apple Silicon MPS device",
+    "real_tools: needs real, locally installed SHELX/PLATON binaries; opt in with CRYSTALX_REAL_TOOLS=1",
+    "platon_data: reads the user's own PLATON distribution via CRYSTALX_PLATON_TEST_DIR",
+]

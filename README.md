@@ -1,132 +1,139 @@
-# AutoCryst (preview)
+# AutoCryst (preview) — Scientific Crystallography Workbench
 
-AutoCryst is a local, AI-assisted workflow for small-molecule crystal structure solution and
-refinement on Apple silicon Macs. It combines the pretrained [CrystalX](https://doi.org/10.1021/jacs.5c21832)
-element-assignment model with the established SHELX programs and PLATON, and keeps every step
-auditable: inputs are never modified, each run is recorded, and the final scientific judgement
-stays with the crystallographer.
+An open, modular single-crystal X-ray diffraction (SC-XRD) structure solution, iterative skeleton reconstruction, publication finishing, and interactive 3D WebGL workbench built around a zero-dependency platform-neutral Python core, interoperating with [CrystalX](https://doi.org/10.1021/jacs.5c21832), MIT [GraPhAI-v1](https://github.com/Project-Lonsdale/GraPhAI-v1), SHELX, and PLATON.
 
-This repository is a **developer preview**. It is a source snapshot of a private development
-repository, without its internal records. Expect rough edges and manual setup.
+> **Scientific Honesty Notice:** Automated solutions and refinements produced by this pipeline are explicitly sealed as `scientifically_validated: false`. Reference CIFs are **never** accepted as solve inputs. Every structure intended for publication must be inspected by a crystallographer and verified with checkCIF / PLATON.
 
-## Status (November 2026)
+---
 
-What works:
+## Architecture
 
-* A local Web GUI (Chinese, Japanese, English) runs the whole chain:
-  1. initial solution (SHELXT; SHELXS/SHELXD; a protein SHELXC/D/E route);
-  2. CrystalX element assignment;
-  3. SHELXL refinement rounds;
-  4. sealed candidate files;
-  5. a 3-D view;
-  6. a separate local checkCIF/PLATON step.
-* The CrystalX heavy-atom (non-hydrogen) stage, selectable as "initial heavy stage", reproduces the
-  upstream CrystalX predictions. In our tests, the upstream code run unchanged and this
-  implementation chose the same element at every site. In development tests on 10 public
-  organic structures it assigned 250 of 250 non-hydrogen elements correctly.
-* CrystalX inference runs on the CPU or on the Apple GPU (PyTorch MPS).
-* A synthetic demo mode runs without any external program or model weight.
-
-Not yet done or still experimental:
-
-* The CrystalX hydrogen stage is not integrated yet.
-* The iterative growth loop and the metal-anchored growth mode are experimental. They can add
-  wrong sites, and large or disordered structures are not solved reliably.
-* SHELX programs for macOS are x86_64 builds and need Rosetta 2. A native backup engine based on
-  cctbx/smtbx is in development.
-* There is no installer; setup is manual (below).
-* A native SwiftUI/Metal frontend is planned; only its Python bridge exists (`crystalx_bridge`).
-
-## Repository layout
-
-| Directory | Contents |
-| --- | --- |
-| `crystalx_core/` | Workflow engine: initial-solution routes, CrystalX assignment boundary, SHELXL rounds, stop codes, sealed run workspaces, comparison tools |
-| `crystalx_web/` | Gradio Web GUI and the macOS double-click launcher |
-| `crystalx_engine_apple_silicon/` | Runs the CrystalX model on Apple silicon (CPU or MPS) from a separately supplied upstream checkout |
-| `crystalx_native_tools/` | Finds and inspects SHELX/PLATON installations, reports native or translated (Rosetta) execution |
-| `crystalx_bridge/` | JSON-lines helper for a future native frontend |
-| `scripts/` | Local startup and test entry point (`scripts/crystalx.sh`) |
-| `toolbox/` | Empty placeholder for your own SHELX/PLATON executables |
-
-## What you must supply
-
-None of the following is included or redistributed here.
-
-* **SHELX** (SHELXT, SHELXL, and optionally SHELXS/SHELXD/SHELXC/SHELXE): from the official
-  SHELX site, after registration.
-* **PLATON** (for local checkCIF).
-* **CrystalX upstream inference code and the official weights**: from
-  [InternScience/CrystalX](https://github.com/InternScience/CrystalX) and the official CrystalX
-  model repository. Expected layout: `crystalx_engine/inference_repo/` with
-  `weights/crystalx-heavy.pth`. The upstream model files and the heavy checkpoint are verified by
-  SHA-256 against the revision this code was tested with; a different revision is refused rather
-  than used silently.
-* **Python 3.10 or newer** (3.12 recommended), from which the bootstrap script below builds the
-  project environment.
-
-## Developer setup (macOS, Apple silicon)
-
-The `python3` that comes with the macOS command line tools is too old. Install Python 3.12 from
-python.org or with Homebrew (`brew install python@3.12`), then:
-
-```sh
-git clone https://github.com/LucidusChen/AutoCryst-Preview.git
-cd AutoCryst-Preview
-PYTHON=python3.12 sh crystalx_web/scripts/bootstrap_web.sh   # creates .venv: core, native tools, CrystalX Apple engine (PyTorch), Web GUI
-sh scripts/crystalx.sh check                                  # checks the four installed packages
-sh scripts/crystalx.sh web                                    # starts the Web GUI on http://127.0.0.1:7860/ (Ctrl-C stops it)
+```text
+crystalx_core/                  # Zero mandatory dependencies (pure stdlib; optional [geo])
+  ├── io/                       # SHELX .ins/.res/.hkl/.lst/.fcf parsers & strict writers
+  ├── domain/                   # Sohncke homochirality guard, Flack/Hooft, symmetry, chemistry
+  ├── solvers/                  # Strategy selector, SHELXT / SHELXS / SHELXD / GraPhAI-v1
+  ├── refinement/               # Bounded SHELXL cycles, adaptive controls, disorder PART 1/2
+  ├── workflow/                 # ledger_v1 Q-peak skeleton growth, free_set R_free, pseudo-sym guard
+  ├── validation/               # Offline local PLATON checkCIF parser & CompletionChecklist
+  └── app/                      # Pure-PyTorch MIT GraPhAI-v1, finishing stage, asset setup CLI
+crystalx_engine_apple_silicon/  # Clean-room native PyTorch CPU/MPS adapter (zero torch_geometric)
+crystalx_native_tools/          # Static Mach-O/ELF inspection & Apple Silicon strict-native policy
+crystalx_api/                   # FastAPI backend: ORTEP ellipsoids, gemmi 3D FFT maps, SSE runs
+crystalx_ui/                    # React 19 + TypeScript + Three.js 60 FPS WebGL crystallographic GUI
+examples/public_cod/            # 3 public-domain (CC0) COD benchmark cases (1565985, 1560235, 1565987)
 ```
 
-The bootstrap downloads ordinary Python packages (Gradio, PyTorch and their dependencies). It never
-downloads CrystalX code or weights and runs no crystallographic program.
+---
 
-### First run: the synthetic demo
+## Key Scientific Capabilities
 
-The demo needs no SHELX, PLATON or model weights. On the start page:
+1. **Multi-Route Initial Phasing (Including Zero-SHELXT Pure-PyTorch Neural Phasing)**
+   - **MIT GraPhAI-v1 (`10-v1`, `20-v1-A`, `20-v1-B`)**: Pure-PyTorch CPU & Apple Silicon MPS implementation with analytic $P\bar{1}$ hemisphere lattice graph construction and answer-free electron-density skewness candidate selection.
+   - **SHELXT** intrinsic phasing and **SHELXS / SHELXD** Patterson & Direct methods, with configurable `FIND` sites, timeouts, and automatic Sohncke subgroup safety checks for enantiopure samples.
 
-1. click **Load the built-in synthetic demo** (载入内置合成演示数据);
-2. keep **Mock demo** selected and click **Start run** (开始运行).
+2. **Ledger-Driven Iterative Skeleton Reconstruction (`ledger_v1`)**
+   - Persistent Q-peak tracking across SHELXL difference-Fourier rounds, prospective `free_set` $R_{\text{free}}$ rollback gating, heavy-atom anchor pseudo-symmetry guard, and CrystalX element reassignment.
+   - Supports large/dense metal clusters via `neighbor_cap_policy="lock_dense_sites"` and dynamic `PLAN` peak scaling so light-atom ligands continue to grow past heavy-atom Fourier ripples.
 
-All numbers in this mode are placeholders from stand-in programs, not results.
+3. **Budgeted Publication Finishing Stage**
+   - `ANIS` anisotropic thermal refinement → SFAC-aware `crystalx-hydro` riding hydrogen placement (`HFIX`, with automatic `BAD AFIX` post-ANIS connectivity recovery) → recommended `WGHT` → `ACTA` CIF generation → `CompletionChecklist` & offline local PLATON `checkCIF`.
 
-### Real data
+4. **Interactive 3D Scientific WebGL Workbench (`crystalx_api` + `crystalx_ui`)**
+   - **60 FPS Three.js Viewport**: 50%-probability ORTEP thermal ellipsoids (exact eigen-decomposition of $U_{\text{cart}} = (M N) U_{\text{cif}} (M N)^T$ with NPD detection), Ball & Stick / Wireframe modes, Asymmetric Unit / Grown Molecule / Unit-Cell Packing.
+   - **Focus & AI Confidence Overlays**: One-click **Metals** or **Heavy ($Z > 8$)** highlight, **CrystalX Confidence Opacity (`Conf α`)** fading uncertain sites, and automatic **3D FFT $F_o - F_c$ / $2F_o - F_c$** isosurface rendering via `gemmi` + Marching Cubes with live $\sigma$ contour slider.
+   - **Live Structure Editing & Refinement**: Click any atom or Q-peak to inspect CrystalX top-4 element probabilities, reassign elements, promote Q-peaks, delete spurious sites, split `PART 1/2` disorder, invert absolute configuration (`MOVE 1 1 1 -1`), trigger additional AI skeleton assignment rounds, refine live with SHELXL, run offline local PLATON `checkCIF` with clickable alert-to-atom focus, and export `.cif` / `.res` / `.fcf` / `.lst` / full Audit ZIP.
 
-* **SHELX/PLATON.** Put the executables in `toolbox/`, or name them in a local, git-ignored
-  `config.local.json`. The macOS SHELX builds are x86_64 and run through Rosetta 2, so allow
-  translation:
+---
 
-  ```json
-  { "toolbox": "toolbox", "strict_native": false }
-  ```
+## Quickstart
 
-* **CrystalX.** Place the upstream inference code at `crystalx_engine/inference_repo/` and the
-  heavy checkpoint at `crystalx_engine/inference_repo/weights/crystalx-heavy.pth`; the folder is
-  git-ignored. Four upstream model files are checked by SHA-256 before use, and a different
-  revision is refused with a message that names the file.
+### Prerequisites
+- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (recommended)
+- **Node.js 20+** (only needed to build the `crystalx_ui` static bundle)
+- **Local crystallographic binaries** (your own legally installed `shelxl`, and optionally `shelxt`, `shelxs`, `shelxd`, `platon` on `PATH` or placed in `./toolbox/`)
 
-See `crystalx_web/README.md` and `scripts/README.md` for the desktop launcher and the test suites
-(`sh scripts/crystalx.sh test all`).
+### 1. Install Python Workspace & Build Frontend
 
-## Scientific scope
+```bash
+# Install all workspace packages (core, apple-silicon adapter, native tools, API) + scientific extras
+uv sync --all-packages --extra geo --extra ml --extra dev
 
-A numerical stop, or a low R1, is not a validated structure. Candidates are labelled as such until
-a crystallographer has checked them. The tool never uses an expert or reference structure as a
-solving input.
+# Build the React + Three.js frontend static bundle
+npm --prefix crystalx_ui ci
+npm --prefix crystalx_ui run build
+```
 
-## Attribution
+### 2. Inspect Environment & Fetch SHA-256 Verified Model Weights
 
-AutoCryst builds on CrystalX: K. Zheng, W. Huang, W. Ouyang, H.-S. Zhong, Y. Li, "CrystalX:
-High-Accuracy Crystal Structure Analysis Using Deep Learning", *J. Am. Chem. Soc.* 2026, 148,
-20412–20421, doi:[10.1021/jacs.5c21832](https://doi.org/10.1021/jacs.5c21832). The upstream code
-is at [InternScience/CrystalX](https://github.com/InternScience/CrystalX). This project is not
-affiliated with or endorsed by the CrystalX authors. See [NOTICE](NOTICE).
+No model weights or upstream CrystalX source files are bundled in git. Use `crystalx setup` to inspect your environment and fetch verified checkpoints into `~/.cache/crystalx/`:
 
-SHELX is by G. M. Sheldrick, PLATON by A. L. Spek, and cctbx/smtbx by their respective authors;
-they are separate programs under their own terms.
+```bash
+# Inspect tools, GPU/MPS, packages, and cached weights (offline, zero network calls)
+uv run crystalx setup
 
-## License
+# Download MIT GraPhAI-v1 (10-v1.pt, ~40 MB, SHA-256 verified)
+uv run crystalx setup --graphai 10-v1
 
-This project's own code is released under the [MIT License](LICENSE). The license does not cover
-CrystalX upstream code or weights, SHELX, PLATON or any other third-party program; they keep their
-own terms.
+# Optional: download upstream CrystalX heavy/hydro checkpoints + pinned inference_repo
+uv run crystalx setup --weights --crystalx-upstream
+# Or if you already have a local CrystalX inference_repo checkout:
+# uv run crystalx setup --link-local /path/to/inference_repo
+```
+
+You can also point to existing assets via environment variables:
+- `CRYSTALX_CACHE_DIR` (default: `~/.cache/crystalx`)
+- `CRYSTALX_INFERENCE_REPO` (path to upstream `inference_repo`)
+- `CRYSTALX_WEIGHTS_DIR` (directory containing `crystalx-heavy.pth` and `crystalx-hydro.pth`)
+
+### 3. Launch the Scientific Web Workbench
+
+```bash
+sh scripts/launch_workbench.sh --host 127.0.0.1 --port 8765
+```
+
+Open `http://127.0.0.1:8765/` in your browser and try any of the **3 bundled public COD demos** (`COD 1565985`, `COD 1560235`, `COD 1565987`) with one click, or upload your own `.ins` + `.hkl` dataset.
+
+---
+
+## CLI Reference
+
+```bash
+uv run crystalx doctor                      # Detect local SHELX/PLATON binaries & host architecture
+uv run crystalx setup                       # Full readiness check (tools, MPS/CUDA, gemmi, weights)
+uv run crystalx diagnose --ins a.ins --hkl a.hkl
+uv run crystalx plan --ins a.ins --hkl a.hkl --metal Cu
+uv run crystalx solve --demo                # Offline synthetic smoke run (zero external binaries)
+uv run crystalx verify-run runs/r-...       # Verify sealed real-tool acceptance record
+```
+
+---
+
+## Testing & Public Hygiene Verification
+
+```bash
+# 1. Core library tests (strict warning filter; works even with zero optional packages)
+uv run pytest crystalx_core/tests -q
+
+# 2. Apple Silicon adapter, native binary auditor, API & preflight tests
+uv run pytest crystalx_engine_apple_silicon/tests crystalx_native_tools/tests crystalx_api/tests tests/test_git_preflight.py -q
+
+# 3. Frontend TypeScript + production bundle check
+npm --prefix crystalx_ui run build
+
+# 4. Repository hygiene & zero-leak audit
+python3 scripts/verify_public_hygiene.py
+```
+
+---
+
+## Citations & License
+
+This repository's original source code is released under the **MIT License** (see [`LICENSE`](LICENSE)). Please review [`NOTICE`](NOTICE) for full third-party attribution and licensing boundaries, and cite the underlying scientific methods when publishing structures solved with this workbench:
+
+- **CrystalX:** *J. Am. Chem. Soc.*, DOI: [`10.1021/jacs.5c21832`](https://doi.org/10.1021/jacs.5c21832)
+- **GraPhAI-v1:** D. M. Melgalvis & T. Rekis (2026), *Project-Lonsdale/GraPhAI-v1* (MIT License); incorporating MLP-Mixer blocks from **PhAI** (Larsen et al., *Science* 2024)
+- **SHELX:** G. M. Sheldrick, *Acta Cryst.* **2015**, A71, 3–8 (SHELXT); *Acta Cryst.* **2015**, C71, 3–8 (SHELXL)
+- **PLATON:** A. L. Spek, *Acta Cryst.* **2020**, E76, 1–11
+- **gemmi:** M. Wojdyr, *J. Open Source Softw.* **2022**, 7(73), 4200
+- **Crystallography Open Database (COD):** S. Gražulis et al., *Nucleic Acids Res.* **2012**, 40, D420–D427 (CC0 1.0 Public Domain)

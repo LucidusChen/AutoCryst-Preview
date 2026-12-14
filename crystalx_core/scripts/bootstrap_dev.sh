@@ -19,15 +19,6 @@ VENV="${CRYSTALX_VENV:-$REPO/.venv}"
 PYTHON="${PYTHON:-python3}"
 
 if [ ! -x "$VENV/bin/python" ]; then
-    # The packages declare requires-python >= 3.10. The python3 that ships with the macOS command
-    # line tools is older, so refuse it here with a clear next step instead of failing inside pip.
-    if ! "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-        echo "Python 3.10 or newer is required (3.12 recommended); '$PYTHON' is not usable:" >&2
-        "$PYTHON" -V >&2 2>&1 || echo "  '$PYTHON' was not found" >&2
-        echo "Install Python 3.12 (python.org installer, or Homebrew: brew install python@3.12)," >&2
-        echo "then run the bootstrap again with PYTHON=python3.12 in front of the command." >&2
-        exit 2
-    fi
     echo "Creating virtual environment: $VENV"
     "$PYTHON" -m venv "$VENV"
 fi
@@ -44,13 +35,9 @@ repair_macos_hidden_flags() {
 repair_macos_hidden_flags
 
 echo "Installing editable development package"
-# The editable installs below use --no-build-isolation, so the build backend must be in the venv.
-# A working development venv already has it, and nothing is fetched then. A fresh venv (Python 3.12
-# no longer seeds setuptools) gets exactly the backend that every pyproject.toml here declares.
-if ! "$VENV/bin/python" -c 'import setuptools' 2>/dev/null; then
-    echo "Installing the declared build backend (setuptools>=68) into the new environment"
-    "$VENV/bin/python" -m pip install "setuptools>=68"
-fi
+# A working development venv already has the build backend, so avoid an unnecessary network fetch
+# for setuptools. A fresh venv without it will fail with pip's normal, explicit guidance instead
+# of silently installing a different package.
 "$VENV/bin/python" -m pip install --no-build-isolation -e "$CORE[dev,geo]"
 repair_macos_hidden_flags
 

@@ -86,6 +86,7 @@ class RefinementSettings:
     strip_q_peaks: bool = True
     timeout_s: float = 900.0
     limits: ResourceLimits | None = None
+    use_free_flags: bool = False
 
     def __post_init__(self) -> None:
         if self.method not in ("ls", "cgls"):
@@ -159,7 +160,7 @@ def prepare_refinement_ins(
 
     def control_block() -> list[str]:
         command = "CGLS" if settings.method == "cgls" else "L.S."
-        block = [f"{command} {settings.cycles}", f"PLAN {settings.plan_peaks}"]
+        block = [f"{command} {settings.cycles}" + (" -1" if settings.use_free_flags else ""), f"PLAN {settings.plan_peaks}"]
         if settings.damp_factor is not None:
             block.append(f"DAMP {settings.damp_factor:g} {settings.damp_shift_esd_limit:g}")
         if settings.write_fcf:

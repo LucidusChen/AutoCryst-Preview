@@ -45,15 +45,32 @@ from crystalx_core.tools.runner import ResourceLimits
 
 __all__ = [
     "PlatonAlert",
+    "HooftEstimate",
     "PlatonReport",
     "PlatonSettings",
     "validation_prerequisites",
+    "parse_hooft_text",
     "parse_chk",
     "parse_chk_text",
     "ALERT_LEVEL_MEANING",
 ]
 
 _ALERT = re.compile(r"^\s*([A-Z][A-Z0-9]{2,7}|[0-9]{3})_ALERT_([1-5])_([ABCG])\b\s*(.*?)\s*$")
+_CHIRALITY_ALERT_CODES = frozenset(
+    {
+        "PLAT032", "PLAT033", "PLAT034", "PLAT790", "PLAT791", "PLAT792", "PLAT793", "PLAT794",
+        "PLAT919", "PLAT920",
+        "032", "033", "034", "790", "791", "792", "793", "794", "919", "920",
+    }
+)
+_HOOFT_Y = re.compile(r"Hooft\s+y\s*=\s*([-+]?[0-9.]+)\s*(?:\(\s*([0-9.]+)\s*\))?", re.IGNORECASE)
+_HOOFT_G = re.compile(r"\bG\s*=\s*([-+]?[0-9.]+)\s*(?:\(\s*([0-9.]+)\s*\))?")
+_HOOFT_P2 = re.compile(r"P2\s*\(\s*true\s*\)\s*[:=]\s*([0-9.eE+-]+)", re.IGNORECASE)
+_HOOFT_P3_TRUE = re.compile(r"P3\s*\(\s*true\s*\)\s*[:=]\s*([0-9.eE+-]+)", re.IGNORECASE)
+_HOOFT_P3_RAC = re.compile(r"P3\s*\(\s*rac[- ]?twin\s*\)\s*[:=]\s*([0-9.eE+-]+)", re.IGNORECASE)
+_HOOFT_P3_FALSE = re.compile(r"P3\s*\(\s*false\s*\)\s*[:=]\s*([0-9.eE+-]+)", re.IGNORECASE)
+_BIJVOET_PAIRS = re.compile(r"(?:Bijvoet\s+Pairs|Pairs\s+used)\s*[:=]?\s*(\d+)", re.IGNORECASE)
+_HOOFT_HINT = re.compile(r"\b(?:Hooft|Bijvoet|P2\(true\)|P3\(true\)|P3\(rac)\b", re.IGNORECASE)
 
 #: The conventional checkCIF meanings, for display only.
 ALERT_LEVEL_MEANING = {
@@ -62,6 +79,19 @@ ALERT_LEVEL_MEANING = {
     "C": "check; ensure it is not caused by an omission or oversight",
     "G": "general information; check that it is not something unexpected",
 }
+
+
+def _parse_esd(val_s: str, su_s: str | None) -> tuple[float, float | None]:
+    val = float(val_s)
+    if su_s is None or not su_s.strip():
+        return val, None
+    s = su_s.strip()
+    if "." in s:
+        return val, float(s)
+    digits = int(s)
+    if "." in val_s:
+        return val, digits * (10.0 ** (-len(val_s.split(".", 1)[1])))
+    return val, float(digits)
 
 
 @dataclass(frozen=True)
@@ -91,9 +121,42 @@ class PlatonAlert:
 
 
 @dataclass(frozen=True)
+class HooftEstimate:
+    """Bayesian Bijvoet-pair (Hooft y / G / P2 / P3) statistics from PLATON output."""
+
+    y: float | None = None
+    su: float | None = None
+    g_value: float | None = None
+    g_su: float | None = None
+    p2_true: float | None = None
+    p3_true: float | None = None
+    p3_rac_twin: float | None = None
+    p3_false: float | None = None
+    n_bijvoet_pairs: int | None = None
+    raw_lines: tuple[str, ...] = ()
+    format_verified: bool = False
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "y": self.y,
+            "su": self.su,
+            "g_value": self.g_value,
+            "g_su": self.g_su,
+            "p2_true": self.p2_true,
+            "p3_true": self.p3_true,
+            "p3_rac_twin": self.p3_rac_twin,
+            "p3_false": self.p3_false,
+            "n_bijvoet_pairs": self.n_bijvoet_pairs,
+            "raw_lines": list(self.raw_lines),
+            "format_verified": self.format_verified,
+        }
+
+
+@dataclass(frozen=True)
 class PlatonReport:
     source: Path | None
     alerts: tuple[PlatonAlert, ...] = ()
+    hooft: HooftEstimate | None = None
     format_verified: bool = False
     lines_read: int = 0
     unrecognised_sample: tuple[str, ...] = field(default_factory=tuple)
@@ -105,6 +168,10 @@ class PlatonReport:
     def counts(self) -> dict[str, int]:
         return {level: self.count(level) for level in "ABCG"}
 
+    @property
+    def chirality_alerts(self) -> tuple[PlatonAlert, ...]:
+        return tuple(a for a in self.alerts if a.code.upper() in _CHIRALITY_ALERT_CODES)
+
     def to_record(self) -> dict[str, object]:
         return {
             "counts": self.counts,
@@ -112,6 +179,8 @@ class PlatonReport:
                 {"token": a.token, "level": a.level, "type": a.alert_type, "text": a.text}
                 for a in self.alerts
             ],
+            "chirality_alerts": [a.token for a in self.chirality_alerts],
+            "hooft": self.hooft.to_record() if self.hooft is not None else None,
             "format_verified": self.format_verified,
             "lines_read": self.lines_read,
             "unrecognised_sample": list(self.unrecognised_sample),
@@ -135,6 +204,60 @@ def validation_prerequisites(workdir: Path, stem: str) -> list[str]:
             "LIST 4 is set."
         )
     return missing
+
+
+def parse_hooft_text(text: str) -> HooftEstimate | None:
+    """Parse PLATON Hooft y / G / P2 / P3 Bayesian Bijvoet statistics from .chk/.lis text."""
+    y = su = g_val = g_su = p2_t = p3_t = p3_r = p3_f = None
+    n_pairs: int | None = None
+    raw: list[str] = []
+
+    for line in text.splitlines():
+        matched_line = False
+        if (m := _HOOFT_Y.search(line)) is not None:
+            y, su = _parse_esd(m.group(1), m.group(2))
+            matched_line = True
+        if (m := _HOOFT_G.search(line)) is not None and ("hooft" in line.lower() or "bijvoet" in line.lower() or "p2(" in line.lower() or "g =" in line.lower()):
+            g_val, g_su = _parse_esd(m.group(1), m.group(2))
+            matched_line = True
+        if (m := _HOOFT_P2.search(line)) is not None:
+            p2_t = float(m.group(1))
+            matched_line = True
+        if (m := _HOOFT_P3_TRUE.search(line)) is not None:
+            p3_t = float(m.group(1))
+            matched_line = True
+        if (m := _HOOFT_P3_RAC.search(line)) is not None:
+            p3_r = float(m.group(1))
+            matched_line = True
+        if (m := _HOOFT_P3_FALSE.search(line)) is not None:
+            p3_f = float(m.group(1))
+            matched_line = True
+        if (m := _BIJVOET_PAIRS.search(line)) is not None:
+            n_pairs = int(m.group(1))
+            matched_line = True
+        if (matched_line or _HOOFT_HINT.search(line)) and len(raw) < 12:
+            raw.append(line.strip())
+
+    # Derive y = (1 - G) / 2 when only G is reported (Hooft et al., J. Appl. Cryst. 2008).
+    if y is None and g_val is not None:
+        y = (1.0 - g_val) / 2.0
+        if g_su is not None:
+            su = g_su / 2.0
+
+    if all(v is None for v in (y, g_val, p2_t, p3_t, p3_r, p3_f, n_pairs)):
+        return None
+    return HooftEstimate(
+        y=y,
+        su=su,
+        g_value=g_val,
+        g_su=g_su,
+        p2_true=p2_t,
+        p3_true=p3_t,
+        p3_rac_twin=p3_r,
+        p3_false=p3_f,
+        n_bijvoet_pairs=n_pairs,
+        raw_lines=tuple(dict.fromkeys(raw)),
+    )
 
 
 def parse_chk(path: Path) -> PlatonReport:
@@ -163,6 +286,7 @@ def parse_chk_text(text: str, *, source: Path | None = None) -> PlatonReport:
     return PlatonReport(
         source=source,
         alerts=tuple(alerts),
+        hooft=parse_hooft_text(text),
         lines_read=len(lines),
         unrecognised_sample=tuple(unrecognised),
     )

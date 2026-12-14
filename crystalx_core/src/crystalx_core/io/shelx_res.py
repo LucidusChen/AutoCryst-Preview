@@ -16,6 +16,8 @@ that, so a six-component U is never truncated to look isotropic.
 from __future__ import annotations
 
 import re
+import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -273,6 +275,23 @@ def read_res(path: Path | str) -> ResFile:
 
         if keyword == "REM":
             rem_lines.append(line.text)
+            if line.text.startswith("REM AUTOCRYST_NATIVE_METRICS "):
+                try:
+                    native=json.loads(line.text[len("REM AUTOCRYST_NATIVE_METRICS "):])
+                    if native.get("schema")!="autocryst.native-metrics/1" or native.get("r1_observed_cutoff")!="I>=2sigma(I)":
+                        raise ValueError("unknown native metric semantics")
+                    floats=("r1_all","r1_observed","wr2","goof","highest_peak","deepest_hole")
+                    integers=("n_all","n_observed","n_parameters")
+                    if (any(native.get(k) is not None and (type(native[k]) not in (int,float) or not math.isfinite(native[k])) for k in floats)
+                            or any(type(native.get(k)) is not int or native[k]<0 for k in integers)):
+                        raise ValueError("invalid native metric values")
+                    r1_all=native.get("r1_all");r1_observed=native.get("r1_observed")
+                    wr2=native.get("wr2");goof=native.get("goof")
+                    n_all=native["n_all"];n_observed=native["n_observed"];n_parameters=native["n_parameters"]
+                    highest_peak=native.get("highest_peak");deepest_hole=native.get("deepest_hole")
+                except (ValueError,TypeError,AttributeError):
+                    warnings.append(f"line {line.first_line_no}: invalid AutoCryst native metric record")
+                continue
             match = _WR2_RE.search(line.text)
             if match:
                 wr2 = float(match.group(1))

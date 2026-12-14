@@ -26,12 +26,20 @@ class StopCodeInfo:
 
 
 STOP_CODES = MappingProxyType({
+    "published_hydrogen_stage_completed": StopCodeInfo("fixed_rounds", "completed",
+        "Heavy assignment, SHELXL connectivity, hydrogen-count prediction, riding-hydrogen and weighting refinements completed."),
     "heavy_stage_completed": StopCodeInfo("fixed_rounds", "completed",
         "The explicitly selected initial heavy assignment and one anisotropic L.S. 16 stage completed; no iterative convergence, hydrogen completion or scientific validation is implied."),
     "no_acceptable_step_in_current_action_set": StopCodeInfo("blocked", "blocked",
         "Distinct proposals were rejected and the reduced action sets through pure refinement are exhausted; the last retained candidate remains unvalidated."),
     "anchor_displacement_unsupported": StopCodeInfo("blocked", "blocked",
         "The configured anchor-support policy blocked the trial after Uiso checks; the remaining supported anchor count was insufficient or block-any was requested."),
+    "space_group_conflicts_with_enantiopure_prior": StopCodeInfo("blocked", "blocked",
+        "The declared or solver-selected space group contains an improper operation incompatible with the enantiopure chemical prior; inspect the suggested proper subgroup."),
+    "anchor_substructure_pseudo_symmetric": StopCodeInfo("blocked", "blocked",
+        "The heavy-atom anchor substructure has an extra improper symmetry operation with neither unmerged Friedel pairs nor a stereochemical prior to break the mirror-image hand."),
+    "hand_not_resolved": StopCodeInfo("blocked", "blocked",
+        "Pseudo-symmetric mirror-image ghost density or excess mirror-paired sites failed to decay during growth; resolve the hand with anomalous data or a chirality prior."),
     "important_coordinates_and_r1_stable": StopCodeInfo("numerical_stop", "completed",
         "Legacy policy: selected important coordinates and R1 met the configured stability tolerances; the candidate remains scientifically unvalidated."),
     "movable_sites_r1_and_growth_stable": StopCodeInfo("numerical_stop", "completed",

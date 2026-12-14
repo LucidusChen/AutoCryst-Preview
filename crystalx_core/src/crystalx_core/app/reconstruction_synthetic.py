@@ -99,6 +99,8 @@ def _bind(request: ReconstructionRequest) -> _Binding:
         raise ReconstructionBlocked("synthetic_provider_requires_mock_demo_mode")
     if request.heavy_preparation != "current_loop":
         raise ReconstructionBlocked("synthetic_provider_supports_current_loop_preparation_only")
+    if request.cycle.texp_enabled:
+        raise ReconstructionBlocked("synthetic_provider_does_not_simulate_metal_tangent_expansion")
     if request.route.strategy is InitialStrategy.PROTEIN_CDE or request.route.protein is not None:
         raise ReconstructionBlocked("synthetic_provider_does_not_accept_protein_or_extra_datasets")
     if (request.cycle.refinement_method != "ls" or request.cycle.early_cgls_rounds or request.cycle.damp_factor is not None
@@ -106,6 +108,8 @@ def _bind(request: ReconstructionRequest) -> _Binding:
         raise ReconstructionBlocked("synthetic_provider_supports_default_refinement_controls_only")
     if request.cycle.inference_protocol != "current_labels":
         raise ReconstructionBlocked("synthetic_provider_supports_current_labels_only")
+    if request.cycle.growth_engine != "legacy":
+        raise ReconstructionBlocked("synthetic_provider_supports_legacy_growth_engine_only")
     if request.checkpoint is not None or request.checkpoint_sha256 is not None or request.device not in ("auto", "cpu"):
         raise ReconstructionBlocked("synthetic_provider_does_not_load_weights_or_use_accelerators")
     if request.candidate_elements and tuple(request.candidate_elements) != _ELEMENTS:

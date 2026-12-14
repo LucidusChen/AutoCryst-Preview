@@ -3,8 +3,9 @@
 Only this grading entry reads the expert, after the candidate seal is verified.
 Nothing returns an expert structure to a solver. Same-cell settings are supported
 with declared symmetry, origin candidates, periodic distances and one-to-one site
-assignment. General change-of-basis/disorder matching and framework topology are
-explicitly not evaluated. Measurements are not a scientific PASS.
+assignment. An explicit opt-in adds bounded unimodular Niggli cell-setting
+alignment. Disorder, nonunimodular cells and framework topology remain outside
+that scope. Measurements are not a scientific PASS.
 
 Optional APIs: https://gemmi.readthedocs.io/en/latest/symmetry.html and
 https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.linear_sum_assignment.html
@@ -54,12 +55,16 @@ class ComparisonPolicy:
     max_wall_seconds: float = 60.0
     coordinate_identity_mode: str = "strict_flat"
     origin_selection: str = "all_sites"
+    basis_change_mode: str = "same_cell"
+    max_basis_candidates: int = 96
 
     def __post_init__(self):
         if self.coordinate_identity_mode not in ("strict_flat","scoped_residues"):
             raise ValueError("Unsupported coordinate identity mode")
         if self.origin_selection not in ("all_sites","metal_anchors"):
             raise ValueError("Unsupported origin selection mode")
+        if self.basis_change_mode not in ("same_cell", "unimodular_niggli"):
+            raise ValueError("Unsupported cell basis change mode")
         for value in (self.distance_tolerance_angstrom, self.cell_length_tolerance_angstrom,
                       self.cell_angle_tolerance_deg, self.symmetry_fractional_tolerance, self.max_wall_seconds):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
@@ -69,7 +74,8 @@ class ComparisonPolicy:
                 raise ValueError("Comparison role declarations must be distinct explicit tuples")
         if any(element not in ATOMIC_NUMBERS for element in self.metal_elements):
             raise ValueError("Metal categories require declared canonical element symbols")
-        for value in (self.max_sites, self.max_origin_candidates, self.max_pair_evaluations, self.max_periodic_images):
+        for value in (self.max_sites, self.max_origin_candidates, self.max_pair_evaluations,
+                      self.max_periodic_images, self.max_basis_candidates):
             if type(value) is not int or value < 1:
                 raise ValueError("Comparison resource bounds must be positive integers")
 
@@ -417,6 +423,59 @@ def _categories(candidate, expert, matches, policy, *, geometry_evaluated):
     return tuple(result)
 
 
+def _basis_alignment(candidate, expert, first_ops, second_ops, cell, policy, deadline, gemmi, scipy_optimize):
+    """Transform only a grading view; reuse the existing origin and assignment authorities."""
+    from crystalx_core.app.lattice_basis import (
+        unimodular_transforms, transform_operations, apply, determinant, BasisUnsupported,
+    )
+    try:
+        matrices, metadata = unimodular_transforms(gemmi.UnitCell(*_cell(candidate)), cell, gemmi=gemmi,
+            length_tolerance=policy.cell_length_tolerance_angstrom,
+            angle_tolerance=policy.cell_angle_tolerance_deg, max_candidates=policy.max_basis_candidates,
+            deadline=deadline)
+    except BasisUnsupported as error:
+        raise _Unsupported(str(error)) from error
+    matcher = _Matcher(cell, policy, deadline)
+    best_key, matches, origin, selected, evaluated = None, (), None, None, 0
+    exhaustive = not metadata["candidate_budget_exhausted"]
+    evaluated_frames = 0
+    for matrix in matrices:
+        if time.monotonic() > deadline:
+            raise _Unsupported("comparison_basis_and_origin_time_budget_exhausted")
+        atoms = tuple(replace(a, **dict(zip(("x", "y", "z"),
+                       (v % 1 for v in apply(matrix, _fractional(a)))))) for a in candidate.atoms)
+        view = replace(candidate, atoms=atoms)
+        moved_ops = transform_operations(first_ops, matrix)
+        shifts, frame_exhaustive = _origins(view, expert, moved_ops, second_ops, policy, deadline)
+        exhaustive = exhaustive and frame_exhaustive
+        evaluated_frames += 1
+        if not shifts:
+            continue
+        if policy.origin_selection == "metal_anchors":
+            first_metal = replace(view, atoms=tuple(a for a in view.atoms if view.element_of(a) in policy.metal_elements))
+            second_metal = replace(expert, atoms=tuple(a for a in expert.atoms if expert.element_of(a) in policy.metal_elements))
+            if not first_metal.atoms or not second_metal.atoms:
+                raise _Unsupported("metal_origin_selection_requires_declared_metal_sites_on_both_sides")
+            anchor_trials = []
+            for shift in shifts:
+                anchors = _assignment(first_metal, second_metal, second_ops, shift, matcher, scipy_optimize)
+                evaluated += 1
+                anchor_trials.append(((-len(anchors), sum(a.distance_angstrom ** 2 for a in anchors), shift), shift))
+            shifts = (min(anchor_trials)[1],)
+        for shift in shifts:
+            trial = _assignment(view, expert, second_ops, shift, matcher, scipy_optimize)
+            if policy.origin_selection != "metal_anchors":
+                evaluated += 1
+            key = (-sum(m.expert_element in policy.metal_elements for m in trial), -len(trial),
+                   sum(m.distance_angstrom ** 2 for m in trial), matrix, shift)
+            if best_key is None or key < best_key:
+                best_key, matches, origin, selected = key, trial, shift, matrix
+    metadata.update(evaluated_frames=evaluated_frames, selected_candidate_to_expert_fractional_matrix=selected,
+                    selected_determinant=determinant(selected) if selected is not None else None,
+                    coordinates_transformed_in_memory_only=True)
+    return matches, origin, exhaustive, evaluated, metadata
+
+
 def compare_sealed_res(run_root: Path, *, private_root: Path, expected_seal_sha256: str,
         expert_path: Path, expert_root: Path, policy: ComparisonPolicy,
         expected_expert_sha256: str | None = None, output_dir: Path | None = None,
@@ -483,8 +542,9 @@ def compare_sealed_res(run_root: Path, *, private_root: Path, expected_seal_sha2
         first_cell, second_cell = _cell(candidate), _cell(expert)
         if first_cell is None or second_cell is None:
             raise _Unsupported("cell_metadata_missing")
-        if (max(abs(a - b) for a, b in zip(first_cell[:3], second_cell[:3])) > policy.cell_length_tolerance_angstrom
-                or max(abs(a - b) for a, b in zip(first_cell[3:], second_cell[3:])) > policy.cell_angle_tolerance_deg):
+        if (policy.basis_change_mode == "same_cell" and
+                (max(abs(a - b) for a, b in zip(first_cell[:3], second_cell[:3])) > policy.cell_length_tolerance_angstrom
+                 or max(abs(a - b) for a, b in zip(first_cell[3:], second_cell[3:])) > policy.cell_angle_tolerance_deg)):
             raise _Unsupported("different_cell_or_basis_setting_requires_a_change_of_basis_provider")
         try:
             gemmi = importlib.import_module("gemmi")
@@ -493,15 +553,28 @@ def compare_sealed_res(run_root: Path, *, private_root: Path, expected_seal_sha2
             raise _Unsupported("optional_gemmi_or_scipy_matching_provider_unavailable") from exc
         cell = gemmi.UnitCell(*second_cell)
         deadline = time.monotonic() + policy.max_wall_seconds
-        first_ops, second_ops = _operators(candidate, gemmi, cell), _operators(expert, gemmi, cell)
+        first_ops = _operators(candidate, gemmi,
+            gemmi.UnitCell(*first_cell) if policy.basis_change_mode != "same_cell" else cell)
+        second_ops = _operators(expert, gemmi, cell)
         _check_distinct_symmetry_sites(candidate, first_ops)
         _check_distinct_symmetry_sites(expert, second_ops)
-        shifts, exhaustive = _origins(candidate, expert, first_ops, second_ops, policy, deadline)
-        if not shifts:
+        if policy.basis_change_mode == "unimodular_niggli":
+            matches, origin, exhaustive, evaluated, basis = _basis_alignment(
+                candidate, expert, first_ops, second_ops, cell, policy, deadline, gemmi, scipy_optimize)
+            settings["basis_change"] = basis
+            settings["metric_frame"] = "expert_cell_after_recorded_unimodular_candidate_transform"
+            if origin is None:
+                raise _Unsupported("declared_symmetries_not_origin_equivalent_after_supported_basis_transforms")
+            if not exhaustive:
+                reasons.append("basis_or_origin_candidate_budget_reached_best_of_supported_search_only")
+            shifts = ()
+        else:
+            shifts, exhaustive = _origins(candidate, expert, first_ops, second_ops, policy, deadline)
+        if not shifts and origin is None:
             raise _Unsupported("declared_symmetries_are_not_origin_equivalent_in_the_supported_cell_basis")
         matcher = _Matcher(cell, policy, deadline)
         best_key = None
-        if policy.origin_selection=="metal_anchors":
+        if policy.origin_selection=="metal_anchors" and policy.basis_change_mode == "same_cell":
             first_metal=replace(candidate,atoms=tuple(a for a in candidate.atoms if candidate.element_of(a) in policy.metal_elements))
             second_metal=replace(expert,atoms=tuple(a for a in expert.atoms if expert.element_of(a) in policy.metal_elements))
             if not first_metal.atoms or not second_metal.atoms:
@@ -523,7 +596,7 @@ def compare_sealed_res(run_root: Path, *, private_root: Path, expected_seal_sha2
                    sum(match.distance_angstrom ** 2 for match in trial), shift)
             if best_key is None or key < best_key:
                 best_key, matches, origin = key, trial, shift
-        if not exhaustive:
+        if not exhaustive and policy.basis_change_mode == "same_cell":
             reasons.append("origin_candidate_budget_reached_best_of_supported_search_only")
     except (_Unsupported, ValueError, RuntimeError, OverflowError) as exc:
         reasons.append(str(exc) if isinstance(exc, _Unsupported) else "optional_geometric_matching_failed")

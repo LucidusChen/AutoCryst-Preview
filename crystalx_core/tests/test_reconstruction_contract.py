@@ -36,7 +36,7 @@ def test_status_summary_and_persisted_stop_share_registry_phase(backend, policy,
     state = service.status(result['run_id'])
     assert result['stop_code'] == state['stop_code'] == code
     assert result['phase'] == state['phase'] == STOP_CODES[code].phase
-    assert result['frontend_contract'] == FRONTEND_CONTRACT == '2026-11-20'
+    assert result['frontend_contract'] == FRONTEND_CONTRACT == '2026-11-26'
     assert result['stop_description'] == state['stop_description'] == STOP_CODES[code].description
     root = service.run_root(result['run_id'])
     assert root == Path(result['run_root'])

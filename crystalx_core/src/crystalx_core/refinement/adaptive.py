@@ -120,6 +120,24 @@ class PruningProposal:
     evidence: dict
 
 
+def parts_mutually_exclusive(part_a: int | None, part_b: int | None) -> bool:
+    """Return True when two SHELX PART numbers belong to alternative conformers that cannot coexist."""
+    pa = int(part_a or 0)
+    pb = int(part_b or 0)
+    return pa != 0 and pb != 0 and abs(pa) != abs(pb)
+
+
+def _is_partial_occupancy(atom) -> bool:
+    if getattr(atom, "part", None) not in (None, 0):
+        return True
+    occ = getattr(atom, "occupancy_code", 11.0)
+    if abs(occ) >= 15.0:
+        return True
+    if 10.0 < occ < 10.99:
+        return True
+    return False
+
+
 def _finite_u(atom,model=None):
     value = displacement_value(model,atom) if model is not None else atom.u_iso
     return value if value is not None and math.isfinite(value) else None
@@ -128,6 +146,8 @@ def _finite_u(atom,model=None):
 def _references(model, policy, assignment_state):
     values = {}
     for atom in model.atoms:
+        if _is_partial_occupancy(atom):
+            continue
         element = model.element_of(atom)
         u = _finite_u(atom,model)
         row = assignment_state.get(atom.label, {})
@@ -355,17 +375,23 @@ def geometry_summary(model, *, policy: AdaptivePolicy):
     elements = [model.element_of(atom) for atom in model.atoms]
     np = index["np"]
     for i, position in enumerate(index["base"]):
+        part_i = getattr(model.atoms[i], "part", 0) or 0
         for image in index["tree"].query_ball_point(position, radius):
             evaluations += 1
             if evaluations > policy.max_neighbor_evaluations:
                 raise ReconstructionBlocked("adaptive_neighbor_evaluation_budget_exceeded")
             j = index["atom_indices"][image]
+            part_j = getattr(model.atoms[j], "part", 0) or 0
             distance = float(np.linalg.norm(index["images"][image] - position))
             if i == j:
+                if part_i < 0:
+                    continue
                 if policy.minimum_bond_distance_angstrom <= distance <= min(
                         policy.maximum_metal_bond_distance_angstrom if elements[i] in METALS else policy.maximum_bond_distance_angstrom,
                         2 * index["radii"][i] * policy.covalent_radius_scale):
                     self_bonds.add(i)
+                continue
+            if parts_mutually_exclusive(part_i, part_j):
                 continue
             key = tuple(sorted((i, j)))
             if key not in pairs or distance < pairs[key]:

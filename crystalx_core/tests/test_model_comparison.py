@@ -45,6 +45,108 @@ def optional_geometry():
     pytest.importorskip("scipy.optimize")
 
 
+def changed_setting(*, operation, atoms=ATOMS, cell=(10, 11, 12, 90, 90, 90), latt=-1, symm=(), shift=(0, 0, 0)):
+    import gemmi
+    op = gemmi.Op(operation)
+    moved_cell = gemmi.UnitCell(*cell).changed_basis_forward(op, set_images=False)
+    moved = tuple((label, sfac, tuple((v + shift[i]) % 1 for i, v in enumerate(op.apply_to_xyz(xyz))))
+                  for label, sfac, xyz in atoms)
+    moved_symm = tuple((op * gemmi.Op(value) * op.inverse()).triplet() for value in symm)
+    return structure(moved, cell=moved_cell.parameters, latt=latt, symm=moved_symm)
+
+
+@pytest.mark.parametrize("operation,cell", [
+    ("z,x,y", (10, 11, 12, 90, 90, 90)),
+    ("x+y,y,z", (10, 11, 12, 90, 90, 90)),
+    ("x+7*y,y,z", (10, 11, 12, 90, 90, 90)),
+    ("x+z,x+y,z", (9.7, 10.8, 12.1, 72, 81, 67)),
+])
+def test_opt_in_unimodular_cell_change_matches_without_rewriting_raw_models(tmp_path, operation, cell):
+    optional_geometry()
+    arguments = inputs(tmp_path, candidate=changed_setting(operation=operation, cell=cell), expert=structure(cell=cell))
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli")
+    raw_candidate = (arguments["run_root"] / "candidate.res").read_bytes()
+    raw_expert = arguments["expert_path"].read_bytes()
+    result = compare_sealed_res(**arguments)
+    assert result.status == "MEASURED_REVIEW_REQUIRED", result.reasons
+    assert len(result.matches) == len(ATOMS) and max(m.distance_angstrom for m in result.matches) < 1e-6
+    assert (arguments["run_root"] / "candidate.res").read_bytes() == raw_candidate
+    assert arguments["expert_path"].read_bytes() == raw_expert
+    assert result.settings["basis_change"]["selected_candidate_to_expert_fractional_matrix"]
+    assert abs(result.settings["basis_change"]["selected_determinant"]) == 1
+    assert result.settings["basis_change"]["raw_files_modified"] is False
+    assert not result.r_comparison["comparable"]  # Raw refinement settings still differ.
+
+
+def test_unimodular_transform_also_conjugates_monoclinic_symmetry(tmp_path):
+    optional_geometry()
+    cell, symm = (8.1, 9.2, 10.3, 90, 103, 90), ("-x,y+1/2,-z+1/2",)
+    candidate = changed_setting(operation="z,x,y", cell=cell, symm=symm, latt=1, shift=(.5, 0, .5))
+    arguments = inputs(tmp_path, candidate=candidate, expert=structure(cell=cell, symm=symm, latt=1))
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli")
+    result = compare_sealed_res(**arguments)
+    assert len(result.matches) == len(ATOMS), result.reasons
+    assert max(m.distance_angstrom for m in result.matches) < 1e-6
+
+
+def test_unimodular_transform_preserves_declared_c_centring(tmp_path):
+    optional_geometry()
+    cell = (10, 12, 15, 90, 100, 90)
+    candidate = changed_setting(operation="y,x,-z", cell=cell, latt=7)
+    arguments = inputs(tmp_path, candidate=candidate, expert=structure(cell=cell, latt=7))
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli")
+    result = compare_sealed_res(**arguments)
+    assert len(result.matches) == len(ATOMS), result.reasons
+    assert max(m.distance_angstrom for m in result.matches) < 1e-6
+
+
+def test_supercell_is_not_mislabeled_as_unimodular_recovery(tmp_path):
+    optional_geometry()
+    atoms = tuple((label, sfac, (xyz[0] / 2, xyz[1], xyz[2])) for label, sfac, xyz in ATOMS)
+    arguments = inputs(tmp_path, candidate=structure(atoms, cell=(20, 11, 12, 90, 90, 90)))
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli")
+    result = compare_sealed_res(**arguments)
+    assert result.status == "PARTIAL" and not result.matches and result.origin_shift_fractional is None
+    assert all(c.recovered_expert_sites is None for c in result.categories)
+
+
+def test_basis_change_does_not_override_wrong_space_group(tmp_path):
+    optional_geometry()
+    arguments = inputs(tmp_path, candidate=changed_setting(operation="z,x,y"), expert=structure(latt=1))
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli")
+    result = compare_sealed_res(**arguments)
+    assert result.status == "PARTIAL" and not result.matches
+    assert any("symmetries" in reason for reason in result.reasons)
+
+
+def test_basis_change_does_not_use_element_labels_as_geometric_pair_cost(tmp_path):
+    optional_geometry()
+    atoms = (("Zn1", 2, ATOMS[0][2]),) + ATOMS[1:]
+    arguments = inputs(tmp_path, candidate=changed_setting(operation="x+y,y,z", atoms=atoms))
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli")
+    result = compare_sealed_res(**arguments)
+    assert len(result.matches) == len(ATOMS), result.reasons
+    metal = next(c for c in result.categories if c.category == "metal")
+    assert metal.recovered_expert_sites == 1 and metal.element_mismatches == 1
+
+
+def test_basis_budget_exhaustion_is_explicit_even_when_retained_frame_fits(tmp_path):
+    optional_geometry()
+    arguments = inputs(tmp_path)
+    arguments["policy"] = replace(arguments["policy"], basis_change_mode="unimodular_niggli", max_basis_candidates=1)
+    result = compare_sealed_res(**arguments)
+    assert result.status == "PARTIAL" and len(result.matches) == len(ATOMS)
+    assert not result.origin_search_exhaustive
+    assert result.settings["basis_change"]["candidate_budget_exhausted"]
+
+
+@pytest.mark.parametrize("kwargs", [{"basis_change_mode": "guess"}, {"max_basis_candidates": 0},
+                                    {"max_basis_candidates": True}])
+def test_cell_basis_policy_rejects_invalid_or_boolean_budgets(kwargs):
+    with pytest.raises(ValueError):
+        ComparisonPolicy(.35, ("Zn",), **kwargs)
+
+
 def test_expert_access_trap_when_candidate_seal_is_invalid(tmp_path, monkeypatch):
     arguments = inputs(tmp_path)
     arguments["expected_seal_sha256"] = "f" * 64

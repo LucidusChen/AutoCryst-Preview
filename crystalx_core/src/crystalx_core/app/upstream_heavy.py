@@ -32,54 +32,18 @@ class HeavyPreparation:
     provenance: dict
 
 
-def prepare_upstream_heavy(model_path: Path, *, source_root: Path,
-                           max_image_candidates: int = 5_000_000,
-                           max_sites: int = 20_000) -> HeavyPreparation:
+def upstream_context(parsed, atoms, label_z, *, max_image_candidates, max_sites):
+    """Build the ordered 3.2 Å shell used by both published model stages."""
     import numpy as np
     from scipy.spatial import cKDTree
     from crystalx_core.app.reconstruction_runtime_inference import _complete_symmetry
 
-    path = Path(model_path).absolute()
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16*1024*1024:
-        raise ReconstructionBlocked('upstream_heavy_requires_bounded_regular_initial_model')
-    parsed = read_res(path)
-    if len(parsed.atoms)>max_sites:
-        raise ReconstructionBlocked('upstream_heavy_main_site_budget_exceeded')
-    if not parsed.header.cell or not parsed.atoms or len({a.label for a in parsed.atoms}) != len(parsed.atoms):
-        raise ReconstructionBlocked('upstream_heavy_requires_cell_and_unique_atom_labels')
-    if any(a.part not in (None,0) or a.residue is not None or a.afix not in (None,0)
-           or len(a.u_values) not in (1,2) or any(not math.isfinite(v) or not -5<v<5 for v in (a.x,a.y,a.z))
-           for a in parsed.atoms):
-        raise ReconstructionBlocked('upstream_heavy_initial_model_parameterization_unsupported')
-    sfac = parsed.header.sfac
-    unit = tuple(int(float(n)) for n in parsed.header.unit)
-    if len(sfac) != len(unit) or not sfac or sum(n for e,n in zip(sfac,unit) if e!='H') <= 0:
-        raise ReconstructionBlocked('upstream_heavy_requires_explicit_positive_sfac_unit')
-    count = len(parsed.atoms)
-    unit_total = sum(n for e,n in zip(sfac,unit) if e!='H')
-    while count and count % unit_total and unit_total % count:
-        count -= 1
-    atoms = parsed.atoms[:count]
-    if not atoms:raise ReconstructionBlocked('upstream_heavy_trim_left_no_atoms')
-    # load_shelxt uses the alphabetic label prefix, not the SFAC index. Preserve
-    # the upstream B/FE context corrections (including their case-sensitive SFAC).
-    symbols = [a.element_prefix for a in parsed.atoms]
-    raw_sfac = next((line.tokens[1:] for line in logical_lines(path) if line.instruction=='SFAC'),())
-    if 'B' in raw_sfac and 'B' not in symbols:symbols[-1]='B'
-    if 'FE' in raw_sfac and 'FE' not in symbols:
-        for i,symbol in enumerate(symbols):
-            if symbol in {'FE','CO','NI','CU','ZN'} and (symbols[i+1] if i+1<len(symbols) else None) not in {'FE','CO','NI','CU','ZN'}:
-                symbols[i]='FE';break
-    symbols=symbols[:count]
-    try:label_z = [atomic_number(e.capitalize()) for e in symbols]
-    except (ValueError,KeyError) as error:
-        raise ReconstructionBlocked('upstream_heavy_requires_shelxt_element_prefix_labels') from error
     matrix = orthogonalisation_matrix(tuple(getattr(parsed.header.cell,k) for k in ('a','b','c','alpha','beta','gamma')))
     main_cart = [frac_to_cart(matrix,(a.x,a.y,a.z)) for a in atoms]
     if len(set(main_cart)) != len(main_cart):
         raise ReconstructionBlocked('upstream_heavy_duplicate_asu_positions_make_mask_ambiguous')
     operators,symmetry_source = _complete_symmetry(parsed)
-    orbit=[]; orbit_z=[]
+    orbit=[]; orbit_z=[]; multiplicities=[]
     for atom,z in zip(atoms,label_z):
         seen=set()
         for op in operators:
@@ -87,6 +51,7 @@ def prepare_upstream_heavy(model_path: Path, *, source_root: Path,
             frac=tuple((sum(op.rotation[i][j]*xyz[j] for j in range(3))+float(op.translation[i]))%1 for i in range(3))
             # A special-position orbit has one representative per exact image.
             if frac not in seen:seen.add(frac);orbit.append(frac);orbit_z.append(z)
+        multiplicities.append(len(seen))
     if len(orbit)*125 > max_image_candidates:
         raise ReconstructionBlocked('upstream_heavy_image_candidate_budget_exceeded')
     tree=cKDTree(np.asarray(main_cart,dtype=np.float64))
@@ -107,6 +72,63 @@ def prepare_upstream_heavy(model_path: Path, *, source_root: Path,
             if pos not in seen:
                 if len(positions)>=max_sites:raise ReconstructionBlocked('upstream_heavy_graph_site_budget_exceeded')
                 seen.add(pos);positions.append(pos);z.append(element)
+    return positions,z,multiplicities,symmetry_source,len(operators)
+
+
+def prepare_upstream_heavy(model_path: Path, *, source_root: Path,
+                           max_image_candidates: int = 5_000_000,
+                           max_sites: int = 20_000,
+                           retention: str = "upstream_divisibility") -> HeavyPreparation:
+    path = Path(model_path).absolute()
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16*1024*1024:
+        raise ReconstructionBlocked('upstream_heavy_requires_bounded_regular_initial_model')
+    parsed = read_res(path)
+    if len(parsed.atoms)>max_sites:
+        raise ReconstructionBlocked('upstream_heavy_main_site_budget_exceeded')
+    if not parsed.header.cell or not parsed.atoms or len({a.label for a in parsed.atoms}) != len(parsed.atoms):
+        raise ReconstructionBlocked('upstream_heavy_requires_cell_and_unique_atom_labels')
+    if any(a.part not in (None,0) or a.residue is not None or a.afix not in (None,0)
+           or len(a.u_values) not in (1,2) or any(not math.isfinite(v) or not -5<v<5 for v in (a.x,a.y,a.z))
+           for a in parsed.atoms):
+        raise ReconstructionBlocked('upstream_heavy_initial_model_parameterization_unsupported')
+    sfac = parsed.header.sfac
+    unit = tuple(int(float(n)) for n in parsed.header.unit)
+    if len(sfac) != len(unit) or not sfac or sum(n for e,n in zip(sfac,unit) if e!='H') <= 0:
+        raise ReconstructionBlocked('upstream_heavy_requires_explicit_positive_sfac_unit')
+    count = len(parsed.atoms)
+    unit_total = sum(n for e,n in zip(sfac,unit) if e!='H')
+    if retention == "upstream_divisibility":
+        while count and count % unit_total and unit_total % count:
+            count -= 1
+    elif retention != "preserve_initial":
+        raise ReconstructionBlocked("unknown_heavy_site_retention_policy")
+    atoms = parsed.atoms[:count]
+    if not atoms:raise ReconstructionBlocked('upstream_heavy_trim_left_no_atoms')
+    # load_shelxt uses the alphabetic label prefix, not the SFAC index. Preserve
+    # the upstream B/FE context corrections (including their case-sensitive SFAC).
+    symbols = [a.element_prefix for a in parsed.atoms]
+    raw_sfac = next((line.tokens[1:] for line in logical_lines(path) if line.instruction=='SFAC'),())
+    if 'B' in raw_sfac and 'B' not in symbols:symbols[-1]='B'
+    if 'FE' in raw_sfac and 'FE' not in symbols:
+        for i,symbol in enumerate(symbols):
+            if symbol in {'FE','CO','NI','CU','ZN'} and (symbols[i+1] if i+1<len(symbols) else None) not in {'FE','CO','NI','CU','ZN'}:
+                symbols[i]='FE';break
+    symbols=symbols[:count]
+    try:label_z = [atomic_number(e.capitalize()) for e in symbols]
+    except (ValueError,KeyError) as error:
+        raise ReconstructionBlocked('upstream_heavy_requires_shelxt_element_prefix_labels') from error
+    positions,z,multiplicities,symmetry_source,general_order = upstream_context(
+        parsed,atoms,label_z,max_image_candidates=max_image_candidates,max_sites=max_sites)
+    # SHELX special-position SOF already includes multiplicity/general order.
+    # FVAR/encoded or physically impossible occupancies cannot support this diagnostic.
+    cell_contributions = []
+    for atom, multiplicity in zip(atoms, multiplicities):
+        contribution = (atom.occupancy_code - 10) * general_order
+        if not 10 < atom.occupancy_code <= 11 or contribution > multiplicity + 1e-6:
+            cell_contributions.append(None)
+        else:
+            cell_contributions.append(contribution)
+    fixed_total = None if None in cell_contributions else sum(cell_contributions)
     allocation=pinned_upstream_helper(source_root,'build_sorted_init_z_from_ratio')
     z[:count]=allocation(sfac,unit,count)
     candidates=tuple(sorted(set(z)))
@@ -116,7 +138,12 @@ def prepare_upstream_heavy(model_path: Path, *, source_root: Path,
     context_ids=tuple(f'upstream-context-{i}' for i in range(len(z)-count))
     request=ElementInferenceRequest(ids+context_ids,tuple(z),tuple(positions),candidates,count)
     if sha256_file(path)!=parsed.sha256:raise ReconstructionBlocked('upstream_heavy_initial_model_changed')
-    provenance={'preparation':'upstream_heavy_v1','main_site_source':'initial_SHELXT_atoms_in_file_order',
+    provenance={'preparation':('upstream_heavy_v1' if retention == 'upstream_divisibility' else 'preserve_initial_heavy_v1'),
+        'site_retention':retention, 'original_site_ids':[a.label for a in parsed.atoms],
+        'retention_reason':('upstream integer divisibility reference' if retention == 'upstream_divisibility'
+                            else 'retain every automatic initial atom in source order'),
+        'retained_orbit_multiplicities':multiplicities, 'fixed_occupancy_cell_total':fixed_total,
+        'cell_total_minus_declared':None if fixed_total is None else fixed_total-unit_total,'main_site_source':'initial_SHELXT_atoms_in_file_order',
         'q_peaks_included':False,'context_radius_angstrom':3.2,'asu_image_exclusion_angstrom':0.2,
         'translation_components':[-2,-1,0,1,2],'deduplication':'exact_Cartesian_first_occurrence',
         'context_descriptors':'SHELXT_label_prefix_with_upstream_B_FE_corrections',
@@ -125,19 +152,19 @@ def prepare_upstream_heavy(model_path: Path, *, source_root: Path,
         'initialization':'SFAC_UNIT_ratio_descending_Z_in_SHELXT_order',
         'candidate_source':'unique_all_graph_descriptors','forced_coverage':True,
         'preparation_implementation_sha256':sha256_file(Path(__file__)),
-        'symmetry_source':symmetry_source,'symmetry_operator_count':len(operators),
-        'orbit_site_count':len(orbit),'graph_site_count':len(z),
+        'symmetry_source':symmetry_source,'symmetry_operator_count':general_order,
+        'orbit_site_count':sum(multiplicities),'graph_site_count':len(z),
         'upstream_prediction_parity_verified':False,'upstream_preprocessing_parity_verified':False,
         'pending_reference_differences':['Gemmi vs cctbx orbit representation/order/roundoff',
             'nearest-32 deterministic graph vs torch_cluster implementation-defined cap']}
     return HeavyPreparation(request,ids,tuple(a.label for a in parsed.atoms[count:]),parsed.sha256,provenance)
 
 
-def infer_upstream_heavy(assigner, model_path: Path):
+def infer_upstream_heavy(assigner, model_path: Path, *, retention="upstream_divisibility"):
     from crystalx_core.app.reconstruction_runtime_inference import RuntimeAssignment
     assigner._verify_assets()
     prepared=prepare_upstream_heavy(model_path,source_root=assigner.source_root,
-                                    max_image_candidates=assigner.max_image_candidates,max_sites=assigner.max_sites)
+                                    max_image_candidates=assigner.max_image_candidates,max_sites=assigner.max_sites,retention=retention)
     request=prepared.request
     if max(request.atomic_numbers)>=min(assigner.backend.shape.num_classes,assigner.backend.shape.max_z):
         raise ReconstructionBlocked('upstream_heavy_descriptors_outside_checkpoint')

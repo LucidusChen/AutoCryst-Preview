@@ -17,7 +17,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__all__ = ["ShelxlListing", "parse_lst", "parse_lst_text"]
+__all__ = ["FlackEstimate", "ShelxlListing", "parse_lst", "parse_lst_text"]
 
 _R1 = re.compile(
     r"R1\s*=\s*([0-9.]+)\s+for\s+(\d+)\s+Fo\s*>\s*4sig\(Fo\)\s+and\s+([0-9.]+)\s+for\s+all\s+(\d+)\s+data",
@@ -38,6 +38,25 @@ _HOLE = re.compile(r"Deepest\s+hole\s+([-0-9.]+)", re.IGNORECASE)
 _PARAMS = re.compile(r"(\d+)\s*/\s*(\d+)\s+parameters", re.IGNORECASE)
 _STARRED = re.compile(r"^\s*\*\*\s*(.+?)\s*\*\*\s*$")
 _WARNING = re.compile(r"^\s*(?:Warning[:!]?\s+.+|.*NON-POSITIVE DEFINITE.*)$", re.IGNORECASE)
+
+# Flack / Parsons absolute-structure patterns across SHELXL-97/2014/2018/2025 listings.
+_FLACK_PARSONS_MAIN = re.compile(
+    r"Flack\s+x\s*=\s*([-+]?[0-9.]+)\s*\(\s*([0-9.]+)\s*\)\s*(?:by\s+Parsons|from\s+(\d+)\s+Parsons\s+quotients)",
+    re.IGNORECASE,
+)
+_FLACK_PARSONS_QUOTIENTS = re.compile(
+    r"(\d+)\s+(?:Parsons\s+)?quotients",
+    re.IGNORECASE,
+)
+_FLACK_CLASSIC_ESD = re.compile(
+    r"Flack\s+x(?:\s+parameter)?\s*=\s*([-+]?[0-9.]+)\s+with\s+(?:esd|su)\s+([0-9.]+)",
+    re.IGNORECASE,
+)
+_FLACK_GENERIC = re.compile(
+    r"Flack\s+x(?:\s+parameter)?\s*=\s*([-+]?[0-9.]+)\s*(?:\(\s*([0-9.]+)\s*\))?",
+    re.IGNORECASE,
+)
+_FLACK_LINE_HINT = re.compile(r"\b(?:Flack|Parsons|quotients|Absolute\s+structure)\b", re.IGNORECASE)
 
 # SHELXL marks both fatal errors and advice with ``** ... **`` -- for example the familiar
 # "** Extinction (EXTI) or solvent water (SWAT) correction may be required **", which is advice.
@@ -62,6 +81,46 @@ _FATAL_WORDS = re.compile(
 _EXPLICIT_REVIEW_ONLY = frozenset({"absolute structure cannot be determined reliably"})
 _EXPLICIT_FATAL = frozenset({"second damp parameter too small for acta"})
 
+
+def _parse_esd_number(value_str: str, su_str: str | None) -> tuple[float, float | None]:
+    """Parse ``0.012(14)`` (concise crystallographic ESD) or ``0.012 (0.014)`` (explicit float)."""
+    val = float(value_str)
+    if su_str is None:
+        return val, None
+    s = su_str.strip()
+    if not s:
+        return val, None
+    if "." in s:
+        return val, float(s)
+    digits = int(s)
+    if "." in value_str:
+        decimals = len(value_str.split(".", 1)[1])
+        return val, digits * (10.0 ** (-decimals))
+    return val, float(digits)
+
+
+@dataclass(frozen=True)
+class FlackEstimate:
+    """Flack/Parsons absolute-structure parameter extracted from a SHELXL listing."""
+
+    x: float | None = None
+    su: float | None = None
+    method: str | None = None  # "parsons" | "classic" | None
+    n_quotients: int | None = None
+    advice: str | None = None  # "invert_suggested" | "unreliable" | None
+    raw_lines: tuple[str, ...] = ()
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "x": self.x,
+            "su": self.su,
+            "method": self.method,
+            "n_quotients": self.n_quotients,
+            "advice": self.advice,
+            "raw_lines": list(self.raw_lines),
+        }
+
+
 # Convergence is deliberately NOT assessed. A small mean shift/su can hide a large individual
 # shift (IUCr checkCIF PLAT080 and the SHFSU01 procedure concern the *maximum* shift/su over all
 # refined parameters), and no convergence policy has been agreed or verified against real SHELXL
@@ -85,6 +144,7 @@ class ShelxlListing:
     highest_peak: float | None = None
     deepest_hole: float | None = None
     parameters_refined: int | None = None
+    flack: FlackEstimate | None = None
     errors: tuple[str, ...] = ()
     """Starred messages with a recognised failure word. They fail the refinement step."""
 
@@ -128,6 +188,7 @@ class ShelxlListing:
             "highest_peak": self.highest_peak,
             "deepest_hole": self.deepest_hole,
             "parameters_refined": self.parameters_refined,
+            "flack": self.flack.to_record() if self.flack is not None else None,
             "convergence": "not_assessed",
             "errors": list(self.errors),
             "warnings": list(self.warnings),
@@ -152,6 +213,13 @@ def parse_lst_text(text: str, *, source: Path | None = None) -> ShelxlListing:
     warnings: list[str] = []
     notices: list[str] = []
     cycles = 0
+
+    flack_x: float | None = None
+    flack_su: float | None = None
+    flack_method: str | None = None
+    flack_quotients: int | None = None
+    flack_advice: str | None = None
+    flack_raw: list[str] = []
 
     for line in text.splitlines():
         if (m := _R1.search(line)) is not None:
@@ -189,9 +257,50 @@ def parse_lst_text(text: str, *, source: Path | None = None) -> ShelxlListing:
             # in the preceding actual cycle. A zero-only listing stays zero.
             if active or "parameters_refined" not in values:
                 values["parameters_refined"] = active
+
+        # Flack / Parsons parsing.
+        if (m := _FLACK_PARSONS_MAIN.search(line)) is not None:
+            flack_x, flack_su = _parse_esd_number(m.group(1), m.group(2))
+            flack_method = "parsons"
+            if m.group(3) is not None:
+                flack_quotients = int(m.group(3))
+            matched.append("flack_parsons")
+            if len(flack_raw) < 10:
+                flack_raw.append(line.strip())
+        elif (m := _FLACK_CLASSIC_ESD.search(line)) is not None:
+            flack_x, flack_su = _parse_esd_number(m.group(1), m.group(2))
+            if flack_method is None:
+                flack_method = "classic"
+            matched.append("flack_classic")
+            if len(flack_raw) < 10:
+                flack_raw.append(line.strip())
+        elif (m := _FLACK_GENERIC.search(line)) is not None:
+            flack_x, flack_su = _parse_esd_number(m.group(1), m.group(2))
+            if "parsons" in line.lower() or "quotient" in line.lower():
+                flack_method = "parsons"
+                matched.append("flack_parsons")
+            else:
+                flack_method = flack_method or "classic"
+                matched.append("flack_classic")
+            if (qm := _FLACK_PARSONS_QUOTIENTS.search(line)) is not None:
+                flack_quotients = int(qm.group(1))
+            if len(flack_raw) < 10:
+                flack_raw.append(line.strip())
+        elif (qm := _FLACK_PARSONS_QUOTIENTS.search(line)) is not None and "flack" in line.lower():
+            flack_quotients = int(qm.group(1))
+            flack_method = "parsons"
+            if len(flack_raw) < 10:
+                flack_raw.append(line.strip())
+        elif _FLACK_LINE_HINT.search(line) and len(flack_raw) < 10:
+            flack_raw.append(line.strip())
+
         if (m := _STARRED.match(line)) is not None:
             message = m.group(1)
             normalized = " ".join(message.split()).casefold()
+            if "absolute structure probably wrong" in normalized or "invert and repeat" in normalized:
+                flack_advice = "invert_suggested"
+            elif normalized in _EXPLICIT_REVIEW_ONLY or "absolute structure cannot be determined" in normalized:
+                flack_advice = "unreliable"
             if normalized in _EXPLICIT_FATAL:
                 errors.append(message)
             elif normalized in _EXPLICIT_REVIEW_ONLY or _ADVISORY_WORDS.search(message):
@@ -202,6 +311,16 @@ def parse_lst_text(text: str, *, source: Path | None = None) -> ShelxlListing:
                 notices.append(message)
         elif _WARNING.match(line):
             warnings.append(line.strip())
+
+    if flack_x is not None or flack_advice is not None or flack_quotients is not None:
+        values["flack"] = FlackEstimate(
+            x=flack_x,
+            su=flack_su,
+            method=flack_method,
+            n_quotients=flack_quotients,
+            advice=flack_advice,
+            raw_lines=tuple(dict.fromkeys(flack_raw))[:10],
+        )
 
     if cycles:
         values["cycles_run"] = cycles

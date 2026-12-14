@@ -160,3 +160,34 @@ def test_anisotropic_output_is_supported_only_by_opt_in_refinement(tmp_path):
     assert all(a.is_anisotropic for a in checked_res(r.model_path,allow_anisotropic=True).atoms)
     with pytest.raises(ReconstructionBlocked,match='anisotropic'):
         checked_res(r.model_path)
+
+
+@pytest.mark.parametrize("symm,counts,sof,expected", [
+    ("", "3 2", "10.5", 5),                # P-1 inversion centre
+    ("SYMM -X,Y+1/2,-Z+1/2", "8 6", "10.5", 14),  # P21/c
+    ("", "7 4", "10.25", 4.5),            # partial occupation and incomplete prior
+    ("", "3 2", "21", None),              # encoded SOF diagnostic unavailable
+])
+def test_preserve_retention_keeps_coordinates_and_uses_orbit_for_diagnostics(
+        tmp_path, source, symm, counts, sof, expected):
+    rows = ["C1 1 .13 .24 .32 11 .03", "O1 2 .65 .32 .24 11 .03"]
+    if symm:
+        rows.append("C2 1 .31 .37 .21 11 .03")
+    rows.append(f"O2 2 0 0 0 {sof} .04")
+    path = model(tmp_path, latt=1, unit=counts, rows=rows)
+    path.write_text(path.read_text().replace("LATT 1", ("LATT 1\n" + symm).rstrip()))
+    original = path.read_bytes()
+    p = prepare_upstream_heavy(path, source_root=source, retention="preserve_initial")
+    assert p.trimmed_site_ids == ()
+    assert p.retained_site_ids == tuple(r.split()[0] for r in rows)
+    assert p.provenance["fixed_occupancy_cell_total"] == expected
+    assert p.request.positions_angstrom[len(rows)-1] == (0, 0, 0)
+    assert path.read_bytes() == original
+
+
+def test_preserve_is_identical_for_general_position_control(tmp_path, source):
+    path = model(tmp_path)
+    default = prepare_upstream_heavy(path, source_root=source)
+    opt_in = prepare_upstream_heavy(path, source_root=source, retention="preserve_initial")
+    assert default.request == opt_in.request
+    assert opt_in.provenance["cell_total_minus_declared"] == 0

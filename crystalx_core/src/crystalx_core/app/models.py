@@ -157,6 +157,10 @@ class ChemicalPriorInput:
     composition: tuple[tuple[str, float], ...] = ()
     """Optional ``(element, count per cell)`` pairs replacing the file's SFAC/UNIT for the solver.
     Empty means "use the file's own". Recorded as an override when used."""
+    enantiopure: bool | None = None
+    amino_acid_hand: str | None = None
+    allow_improper_space_group: bool = False
+    allow_arbitrary_hand_break: bool = False
 
     def validate(self) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
@@ -169,6 +173,22 @@ class ChemicalPriorInput:
                             "unknown_element", field_name, f"{token!r} is not an element symbol"
                         )
                     )
+        if self.racemic and self.enantiopure is True:
+            issues.append(
+                ValidationIssue(
+                    "contradictory_chirality_prior",
+                    "enantiopure",
+                    "cannot declare both racemic=True and enantiopure=True",
+                )
+            )
+        if self.amino_acid_hand is not None and self.amino_acid_hand not in ("L", "D"):
+            issues.append(
+                ValidationIssue(
+                    "invalid_amino_acid_hand",
+                    "amino_acid_hand",
+                    f"amino_acid_hand must be 'L', 'D', or None, got {self.amino_acid_hand!r}",
+                )
+            )
         # peptide + racemic is a legitimate declaration (racemic protein crystallography exists); it
         # is resolved by ChemicalPrior.is_enantiopure(), not refused here.
         seen: set[str] = set()
@@ -193,11 +213,13 @@ class ChemicalPriorInput:
 
     def to_prior(self) -> ChemicalPrior:
         metals = tuple(MetalPrior(element=_normalise_element(m)) for m in self.metals)
+        resolved_enantiopure = False if self.racemic else self.enantiopure
         return ChemicalPrior(
             metals=metals,
             declared_elements=tuple(_normalise_element(e) for e in self.elements),
             is_peptide_like=self.peptide,
-            enantiopure=False if self.racemic else None,
+            enantiopure=resolved_enantiopure,
+            amino_acid_hand=self.amino_acid_hand,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -207,7 +229,34 @@ class ChemicalPriorInput:
             "peptide": self.peptide,
             "racemic": self.racemic,
             "composition": [[s, c] for s, c in self.composition],
+            "enantiopure": self.enantiopure,
+            "amino_acid_hand": self.amino_acid_hand,
+            "allow_improper_space_group": self.allow_improper_space_group,
+            "allow_arbitrary_hand_break": self.allow_arbitrary_hand_break,
         }
+
+    @classmethod
+    def from_dict(cls, value: dict[str, object] | "ChemicalPriorInput") -> "ChemicalPriorInput":
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("ChemicalPriorInput.from_dict expects a dict")
+        known = set(cls.__dataclass_fields__)
+        extra = set(value) - known
+        if extra:
+            raise ValueError(f"unknown ChemicalPriorInput fields: {sorted(extra)}")
+        comp = tuple((str(s), float(c)) for s, c in value.get("composition", ()))  # type: ignore[union-attr]
+        return cls(
+            metals=tuple(str(m) for m in value.get("metals", ())),  # type: ignore[union-attr]
+            elements=tuple(str(e) for e in value.get("elements", ())),  # type: ignore[union-attr]
+            peptide=bool(value.get("peptide", False)),
+            racemic=bool(value.get("racemic", False)),
+            composition=comp,
+            enantiopure=value.get("enantiopure", None),  # type: ignore[arg-type]
+            amino_acid_hand=value.get("amino_acid_hand", None),  # type: ignore[arg-type]
+            allow_improper_space_group=bool(value.get("allow_improper_space_group", False)),
+            allow_arbitrary_hand_break=bool(value.get("allow_arbitrary_hand_break", False)),
+        )
 
     @classmethod
     def parse_composition(cls, text: str) -> tuple[tuple[str, float], ...]:

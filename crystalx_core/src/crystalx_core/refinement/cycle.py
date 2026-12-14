@@ -83,7 +83,7 @@ def promote_initial_peaks(source: Path, destination: Path, *, source_program: st
     parsed = read_res(source)
     atom_ids={atom.label for atom in parsed.atoms}
     density_rows={}
-    if source_program=="shelxt":
+    if source_program in {"shelxt","shelxs"}:
         for line in logical_lines(source):
             if line.tokens and line.tokens[0] in atom_ids and len(line.tokens)==8:
                 try:
@@ -138,7 +138,13 @@ def promote_initial_peaks(source: Path, destination: Path, *, source_program: st
             "shelxt_typed_peak_heights":density_rows,"normalization":"retain_u_iso_and_record_trailing_density_height"}
 
 
-def checked_res(path: Path, *, allow_anisotropic: bool = False) -> ResFile:
+def checked_res(
+    path: Path,
+    *,
+    allow_anisotropic: bool = False,
+    allow_riding_h: bool = False,
+    allow_disorder: bool = False,
+) -> ResFile:
     if path.is_symlink() or not path.is_file() or path.stat().st_size > _MAX_BYTES:
         raise ReconstructionBlocked("model_must_be_a_bounded_regular_file")
     parsed = read_res(path)
@@ -149,8 +155,16 @@ def checked_res(path: Path, *, allow_anisotropic: bool = False) -> ResFile:
     if len(set(labels)) != len(labels):
         raise ReconstructionBlocked("residue_scoped_or_duplicate_labels_require_a_separate_adapter")
     for atom in parsed.atoms:
-        if (atom.part not in (None, 0) or atom.residue is not None or atom.afix not in (None, 0)
-                or len(atom.u_values) not in ((1,6) if allow_anisotropic else (1,)) or not 1 <= atom.sfac_index <= len(parsed.header.sfac)
+        part_blocked = (not allow_disorder) and atom.part not in (None, 0)
+        resi_blocked = (not allow_disorder) and atom.residue is not None
+        afix_blocked = (
+            atom.afix not in (None, 0)
+            and not (allow_riding_h and parsed.element_of(atom) == "H" and atom.afix in (13, 23, 43, 93, 137, 147, 153, 163))
+            and not (allow_disorder and atom.afix in (56, 66, 116, 176))
+        )
+        if (part_blocked or resi_blocked or afix_blocked
+                or len(atom.u_values) not in ((1, 6) if allow_anisotropic else (1,))
+                or not 1 <= atom.sfac_index <= len(parsed.header.sfac)
                 or any(not math.isfinite(x) for x in (atom.x, atom.y, atom.z, atom.occupancy_code, *atom.u_values))
                 or any(not -5 < x < 5 for x in (atom.x, atom.y, atom.z))):
             raise ReconstructionBlocked("unsupported_disorder_anisotropic_or_encoded_coordinate_seed")
@@ -169,6 +183,8 @@ def setting_key(model: ResFile, hkl_sha256: str) -> str:
         except InvalidOperation:
             return token.upper()
     for line in logical_lines(model.source):
+        if line.instruction == "END":
+            break
         if line.instruction not in commands:continue
         if line.instruction=="BASF":
             records.append(["BASF_PARAMETER_COUNT",len(line.tokens)-1])
@@ -431,18 +447,26 @@ class FileRefinementResult:
     artifact_sha256s: tuple[tuple[str,str], ...] = ()
     method: str = "ls"
     fourier_map: int = 2
+    flack: object | None = None
 
 
 def refine_file(*, model_path: Path, hkl_path: Path, directory: Path, adapter: ExternalToolAdapter,
                 cycles: int, timeout_s: float, cancel: CancelToken, plan_peaks: int = 20,
                 method: str = "ls", damp_factor: float | None = None, damp_shift_esd_limit: float = 15.0,
                 locked_sites: tuple[str, ...] = (), limits: ResourceLimits | None = None,
-                isotropic: bool = True,fourier_map:int=2,anisotropic_metals:bool=False) -> FileRefinementResult:
+                isotropic: bool = True, fourier_map: int = 2, anisotropic_metals: bool = False,
+                use_free_flags: bool = False, riding_h_counts: dict[str, int] | None = None,
+                allow_disorder: bool = False) -> FileRefinementResult:
     from crystalx_core.io.shelxl_lst import parse_lst_text
     directory.mkdir(parents=True, exist_ok=False)
     if type(anisotropic_metals) is not bool or anisotropic_metals and not isotropic:
         raise ValueError("choose global or metal-only anisotropic refinement explicitly")
-    source = checked_res(model_path,allow_anisotropic=not isotropic or anisotropic_metals)
+    source = checked_res(
+        model_path,
+        allow_anisotropic=not isotropic or anisotropic_metals,
+        allow_riding_h=riding_h_counts is not None,
+        allow_disorder=allow_disorder,
+    )
     if anisotropic_metals and any(a.is_anisotropic and source.element_of(a) not in METALS for a in source.atoms):
         raise ReconstructionBlocked("metal_only_anisotropic_policy_received_anisotropic_nonmetal")
     metal_ids=tuple(a.label for a in source.atoms if source.element_of(a) in METALS) if anisotropic_metals else ()
@@ -451,7 +475,7 @@ def refine_file(*, model_path: Path, hkl_path: Path, directory: Path, adapter: E
     initial_only={"TREF","PATT","TEXP","FIND","PLOP","NTRY","PATS","GROP"}
     source_text="\n".join(physical for line in logical_lines(model_path)
                             if line.instruction not in initial_only for physical in line.raw_lines)+"\n"
-    text, changes, _, _ = prepare_refinement_ins(source_text, RefinementSettings(cycles=cycles, plan_peaks=plan_peaks, method=method,isotropic=isotropic,fourier_map=fourier_map,
+    text, changes, _, _ = prepare_refinement_ins(source_text, RefinementSettings(cycles=cycles, plan_peaks=plan_peaks, method=method,use_free_flags=use_free_flags,isotropic=isotropic,fourier_map=fourier_map,
         damp_factor=damp_factor, damp_shift_esd_limit=damp_shift_esd_limit))
     locked = {a.label: a for a in source.atoms if a.label in locked_sites}
     if len(locked) != len(locked_sites):
@@ -514,28 +538,59 @@ def refine_file(*, model_path: Path, hkl_path: Path, directory: Path, adapter: E
     if listing.has_fatal_error:
         raise ReconstructionBlocked("shelxl_listing_reports_fatal_error:" + "; ".join(listing.errors))
     # Decode only the exact hard-coordinate effects applied to this invocation. Raw bytes stay.
+    # SHELX identifiers are case-insensitive and SHELXL canonicalizes them to uppercase; restore
+    # the exact input spelling in normalized model.res while leaving raw trial.res untouched.
+    source_by_upper = {a.label.upper(): a.label for a in source.atoms}
+    locked_by_upper = {k.upper(): v for k, v in locked.items()}
     output = []
+    seen_end = False
     for logical in _logical_from_text(retained_outputs["trial.res"].decode("utf-8").splitlines()):
         row = logical.text.split()
-        if row and row[0] in locked:
+        if logical.instruction == "END":
+            seen_end = True
+            output.extend(logical.raw_lines)
+            continue
+        upper_key = row[0].upper() if (not seen_end and row) else ""
+        if upper_key in locked_by_upper:
             if len(row) not in (7,12):
                 raise ReconstructionBlocked("unexpected_anchor_parameterization")
-            expected = locked[row[0]]
+            expected = locked_by_upper[upper_key]
             values = [float(x) for x in row[2:5]]
             originals=(expected.x,expected.y,expected.z)
             if any(not math.isclose(value,10+original,rel_tol=0.,abs_tol=_FIXED_COORDINATE_PRINT_TOLERANCE)
                    for value,original in zip(values,originals)):
                 raise ReconstructionBlocked("fixed_metal_coordinate_drift_or_encoding_changed")
+            row[0] = source_by_upper.get(upper_key, row[0])
             row[2:5] = [f"{value:.8f}" for value in originals]
+            output.extend(shelx_continuation_rows(row))
+        elif upper_key in source_by_upper and row[0] != source_by_upper[upper_key] and len(row) in (7, 12):
+            row[0] = source_by_upper[upper_key]
             output.extend(shelx_continuation_rows(row))
         else:
             output.extend(logical.raw_lines)
     normalized = directory/"model.res"; normalized.write_text("\n".join(output)+"\n")
-    returned = checked_res(normalized,allow_anisotropic=not isotropic or anisotropic_metals)
+    returned = checked_res(
+        normalized,
+        allow_anisotropic=not isotropic or anisotropic_metals,
+        allow_riding_h=riding_h_counts is not None,
+        allow_disorder=allow_disorder,
+    )
+    def identities(model):
+        return [(a.label,model.element_of(a)) for a in model.atoms if riding_h_counts is None or model.element_of(a)!="H"]
+    if riding_h_counts is not None:
+        counts={};parent=None
+        for atom in returned.atoms:
+            if returned.element_of(atom)!="H":
+                parent=atom.label
+            else:
+                if not parent or not atom.afix:
+                    raise ReconstructionBlocked("hydrogen_output_requires_verified_riding_parent")
+                counts[parent]=counts.get(parent,0)+1
+        if counts!=riding_h_counts:
+            raise ReconstructionBlocked("hydrogen_generated_counts_differ_from_hfix")
     if anisotropic_metals and any(a.is_anisotropic and returned.element_of(a) not in METALS for a in returned.atoms):
         raise ReconstructionBlocked("metal_only_anisotropic_policy_produced_anisotropic_nonmetal")
-    if ([(a.label,returned.element_of(a)) for a in returned.atoms]
-            != [(a.label,source.element_of(a)) for a in source.atoms]
+    if (identities(returned) != identities(source)
             or setting_key(returned,original_hkl) != setting_key(source,original_hkl)):
         raise ReconstructionBlocked("refinement_changed_sites_elements_or_reflection_setting")
     r1 = returned.r_factors.r1_observed if returned.r_factors.r1_observed is not None else listing.r1_observed
@@ -550,7 +605,8 @@ def refine_file(*, model_path: Path, hkl_path: Path, directory: Path, adapter: E
     return FileRefinementResult(normalized,raw,directory/"trial.cif" if (directory/"trial.cif").is_file() else None,
         directory/"trial.fcf" if (directory/"trial.fcf").is_file() else None,float(r1),listing.wr2,
         listing.goof,listing.n_all,listing.parameters_refined,record,
-        tuple([(name,record.output_hashes[name]) for name in retained_outputs]+[("model.res",sha256_file(normalized))]),method,fourier_map)
+        tuple([(name,record.output_hashes[name]) for name in retained_outputs]+[("model.res",sha256_file(normalized))]),
+        method,fourier_map,listing.flack)
 
 
 def finalize_cgls_exports(**kwargs):

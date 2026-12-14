@@ -9,7 +9,6 @@
 include README.md
 include pyproject.toml
 include MANIFEST.in
-include IDE_TASKS.md
 
 recursive-include tests *.py
 

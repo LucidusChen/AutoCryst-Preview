@@ -166,10 +166,266 @@ class RuntimeElementAssigner:
         for name, expected in self.source_pins.items():
             _read_pinned(self.source_root / name, expected)
 
-    def assign_upstream_heavy(self, model_path: Path) -> RuntimeAssignment:
+    def assign_upstream_heavy(self, model_path: Path, *, retention: str = "upstream_divisibility") -> RuntimeAssignment:
         """One opt-in initial SHELXT heavy stage; no Q peak descriptors."""
         from crystalx_core.app.upstream_heavy import infer_upstream_heavy
-        return infer_upstream_heavy(self,model_path)
+        return infer_upstream_heavy(self,model_path,retention=retention)
+
+    def assign_atoms_only_32a(
+        self,
+        model_path: Path,
+        *,
+        candidate_elements: tuple[str, ...],
+        input_protocol: str = "current_labels",
+        original_ins_path: Path | None = None,
+        initial_labels: dict[str, str] | None = None,
+        protocol_seed: int = 42,
+    ) -> RuntimeAssignment:
+        """Atoms-only 3.2 A / 0.2 A upstream_context assignment with preserve_initial retention.
+
+        Never includes Q peaks and never applies the UNIT-divisibility tail trim.
+        Uses SFAC-derived elements (so provisional Xnnn labels are supported) and
+        records special-position orbit diagnostics transparently.
+        """
+        from crystalx_core.app.upstream_heavy import upstream_context
+
+        if (
+            not isinstance(candidate_elements, tuple)
+            or not candidate_elements
+            or any(not isinstance(element, str) for element in candidate_elements)
+        ):
+            raise ReconstructionBlocked("runtime_inference_requires_explicit_candidate_elements")
+        if input_protocol not in INPUT_PROTOCOLS or type(protocol_seed) is not int or not 0 <= protocol_seed < 2**32:
+            raise ReconstructionBlocked("runtime_inference_input_protocol_or_seed_invalid")
+        try:
+            supplied = tuple(sorted(set(atomic_number(element) for element in candidate_elements)))
+        except (KeyError, ValueError) as exc:
+            raise ReconstructionBlocked("runtime_inference_candidate_element_unknown") from exc
+        candidates = tuple(z for z in supplied if z > 1)
+        if len(candidates) < 2 or max(candidates) >= min(self.backend.shape.num_classes, self.backend.shape.max_z):
+            raise ReconstructionBlocked("runtime_inference_candidates_do_not_fit_heavy_checkpoint")
+
+        self._verify_assets()
+        path = Path(model_path).absolute()
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > _MAX_MODEL_BYTES:
+            raise ReconstructionBlocked("runtime_inference_model_must_be_a_bounded_regular_snapshot")
+        model_sha = sha256_file(path)
+        _read_pinned(path, model_sha, max_bytes=_MAX_MODEL_BYTES)
+        parsed = read_res(path)
+        model = read_snapshot(
+            path,
+            reflection_sha256="runtime-model-only-no-reflection-binding",
+            coordinate_bound=5.0,
+            allow_nonpositive_u=True,
+            allow_anisotropic_metals=self.allow_anisotropic_metals,
+        )
+        if parsed.sha256 != model_sha or model.sha256 != model_sha:
+            raise ReconstructionBlocked("runtime_inference_model_changed_during_parse")
+
+        atoms = parsed.atoms
+        count = len(atoms)
+        if count > self.max_sites:
+            raise ReconstructionBlocked("upstream_heavy_main_site_budget_exceeded")
+
+        declared_labels = {} if initial_labels is None else dict(initial_labels)
+        if any(
+            not isinstance(k, str) or not k or not isinstance(v, str) or v not in ATOMIC_NUMBERS
+            for k, v in declared_labels.items()
+        ):
+            raise ReconstructionBlocked("initial_label_protocol_requires_known_element_symbols")
+        if input_protocol in ("initial_labels", "upstream_ins") and not declared_labels:
+            raise ReconstructionBlocked("input_protocol_requires_frozen_initial_automatic_labels")
+
+        current_z = [atomic_number(parsed.element_of(atom)) for atom in atoms]
+        if input_protocol == "current_labels":
+            orbit_input_z = current_z
+        else:
+            orbit_input_z = [
+                atomic_number(declared_labels[atom.label]) if atom.label in declared_labels else self.q_descriptor
+                for atom in atoms
+            ]
+
+        positions, z, multiplicities, symmetry_source, general_order = upstream_context(
+            parsed,
+            atoms,
+            orbit_input_z,
+            max_image_candidates=self.max_image_candidates,
+            max_sites=self.max_sites,
+        )
+
+        # Special-position cell-content diagnostic (never triggers site deletion).
+        cell_contributions = []
+        for atom, multiplicity in zip(atoms, multiplicities):
+            contribution = (atom.occupancy_code - 10.0) * general_order
+            if not 10.0 < atom.occupancy_code <= 11.0 or contribution > multiplicity + 1e-6:
+                cell_contributions.append(None)
+            else:
+                cell_contributions.append(contribution)
+        fixed_total = None if None in cell_contributions else sum(cell_contributions)
+        unit_total = (
+            sum(int(float(n)) for e, n in zip(parsed.header.sfac, parsed.header.unit) if e != "H")
+            if parsed.header.sfac and len(parsed.header.sfac) == len(parsed.header.unit)
+            else None
+        )
+
+        original_path = None
+        original_sha = None
+        ratio_metadata = None
+        effective_candidates = candidates
+        if input_protocol == "upstream_ins":
+            if original_ins_path is None:
+                raise ReconstructionBlocked("upstream_input_protocol_requires_original_sfac_unit")
+            original_path = Path(original_ins_path).absolute()
+            try:
+                if original_path.is_symlink() or not original_path.is_file():
+                    raise OSError("not a regular original INS")
+                original_sha = sha256_file(original_path)
+                _read_pinned(original_path, original_sha, max_bytes=_MAX_MODEL_BYTES)
+                header = read_ins_header(original_path)
+            except ReconstructionBlocked:
+                raise
+            except Exception as error:
+                raise ReconstructionBlocked("input_protocol_original_ins_unreadable") from error
+            if header.sha256 != original_sha or header.has_atom_records:
+                raise ReconstructionBlocked("input_protocol_requires_atom_free_original_ins")
+            if not header.sfac or len(header.sfac) != len(header.unit):
+                raise ReconstructionBlocked("upstream_input_protocol_requires_original_sfac_unit")
+            if any(not math.isfinite(v) or v < 0 for v in header.unit):
+                raise ReconstructionBlocked("upstream_input_protocol_unit_counts_invalid")
+            if 1 in current_z:
+                raise ReconstructionBlocked("upstream_heavy_protocol_requires_nonhydrogen_main_sites")
+            counts = tuple(int(float(v)) for v in header.unit)
+            try:
+                ratio = pinned_upstream_helper(self.source_root, "build_sorted_init_z_from_ratio")
+                z[:count] = list(ratio(header.sfac, counts, count))
+            except Exception as error:
+                raise ReconstructionBlocked("upstream_ratio_initialization_failed") from error
+            if any(val not in candidates for val in z):
+                raise ReconstructionBlocked("upstream_graph_descriptors_exceed_declared_candidate_scope")
+            effective_candidates = tuple(sorted(set(z)))
+            if len(effective_candidates) < 2:
+                raise ReconstructionBlocked("upstream_graph_requires_two_effective_element_candidates")
+            ratio_metadata = {
+                "original_sfac": header.sfac,
+                "original_unit": header.unit,
+                "integer_unit_used": counts,
+                "main_site_count": count,
+            }
+
+        if max(z) >= min(self.backend.shape.num_classes, self.backend.shape.max_z):
+            raise ReconstructionBlocked("input_protocol_descriptor_exceeds_checkpoint_embedding")
+
+        ids = tuple(atom.label for atom in atoms)
+        context_ids = tuple(f"upstream-context-{i}" for i in range(len(z) - count))
+        request = ElementInferenceRequest(
+            ids + context_ids,
+            tuple(z),
+            tuple(positions),
+            effective_candidates,
+            count,
+        )
+        _read_pinned(path, model_sha, max_bytes=_MAX_MODEL_BYTES)
+        try:
+            if input_protocol == "upstream_ins":
+                result, choices = self.backend.predict_elements_with_coverage(
+                    request, device=self.device, allow_cpu_fallback=False
+                )
+            else:
+                result = self.backend.predict_elements(
+                    request, device=self.device, allow_cpu_fallback=False
+                )
+                choices = tuple(pred.topk[0].atomic_number for pred in result.predictions)
+        except Exception as exc:
+            raise ReconstructionBlocked("runtime_pretrained_prediction_failed_without_fallback") from exc
+
+        expected_model_sources = tuple(
+            sorted(
+                (Path(name).name, sha)
+                for name, sha in self.source_pins.items()
+                if str(Path(name).parent) == "crystalx_infer/models"
+            )
+        )
+        if (
+            not isinstance(result, ElementInferenceResult)
+            or result.input_sha256 != digest(request)
+            or result.model_identity.weights_sha256 != self.expected_sha256
+            or result.fell_back is not False
+            or result.model_identity.source_files != expected_model_sources
+            or result.candidate_atomic_numbers != effective_candidates
+            or result.device_requested != self.device
+            or result.device_used != self.device
+            or tuple(p.site_id for p in result.predictions) != ids
+            or result.scientific_validation_performed
+            or result.probabilities_calibrated
+        ):
+            raise ReconstructionBlocked("runtime_pretrained_prediction_identity_or_scope_differs")
+        if len(choices) != len(ids) or any(type(val) is not int or val not in effective_candidates for val in choices):
+            raise ReconstructionBlocked("runtime_protocol_element_choices_do_not_match_main_sites")
+        for pred in result.predictions:
+            top = pred.topk
+            if (
+                not 2 <= len(top) <= min(5, len(effective_candidates))
+                or len({p.atomic_number for p in top}) != len(top)
+                or any(
+                    p.atomic_number not in effective_candidates
+                    or not math.isfinite(p.probability)
+                    or not 0 <= p.probability <= 1
+                    for p in top
+                )
+                or any(a.probability < b.probability for a, b in zip(top, top[1:]))
+                or sum(p.probability for p in top) > 1.00001
+            ):
+                raise ReconstructionBlocked("runtime_pretrained_probability_rows_invalid")
+
+        self._verify_assets()
+        _read_pinned(path, model_sha, max_bytes=_MAX_MODEL_BYTES)
+        if original_path is not None and original_sha is not None:
+            _read_pinned(original_path, original_sha, max_bytes=_MAX_MODEL_BYTES)
+
+        symbols = {num: sym for sym, num in ATOMIC_NUMBERS.items()}
+        provenance = {
+            "protocol": "crystalx-atoms-only-32a/1",
+            "model_path": str(path),
+            "weights_path": str(self.checkpoint),
+            "weights_sha256": self.expected_sha256,
+            "official_revision": OFFICIAL_HEAVY_REVISION if self.expected_sha256 == OFFICIAL_HEAVY_SHA256 else None,
+            "source_sha256": self.source_pins,
+            "runtime_implementation_sha256": sha256_file(Path(__file__)),
+            "symmetry_provenance": symmetry_source,
+            "symmetry_operator_count": general_order,
+            "context_radius_angstrom": 3.2,
+            "asu_image_exclusion_angstrom": 0.2,
+            "translation_components": [-2, -1, 0, 1, 2],
+            "site_retention": "preserve_initial",
+            "retained_site_ids": ids,
+            "trimmed_site_ids": (),
+            "retained_orbit_multiplicities": multiplicities,
+            "fixed_occupancy_cell_total": fixed_total,
+            "non_h_unit_total": unit_total,
+            "q_peaks_included": False,
+            "main_atom_count": count,
+            "selected_peak_count": 0,
+            "total_graph_sites": len(request.site_ids),
+            "truncated_nodes": int(result.truncated_nodes),
+            "anisotropic_metals_allowed": self.allow_anisotropic_metals,
+            "nonpositive_u_sites_preserved_for_geometry_only_inference": [
+                s.site_id for s in model.sites if s.u_iso <= 0
+            ],
+            "actual_pretrained_weights_executed": True,
+            "model_training_performed": False,
+            "scientific_validation_performed": False,
+            "probabilities_calibrated": False,
+            "no_cpu_fallback": True,
+            "input_protocol": input_protocol,
+            "ratio_initialization": ratio_metadata,
+            "protocol_element_choices": {key: symbols[chosen] for key, chosen in zip(ids, choices)},
+            "coverage_adjusted_sites": [
+                key
+                for key, chosen, pred in zip(ids, choices, result.predictions)
+                if chosen != pred.topk[0].atomic_number
+            ],
+        }
+        return RuntimeAssignment(request, result, model_sha, ids, (), provenance)
 
     def assign(self, model_path: Path, *, candidate_elements: tuple[str, ...],
                include_q_peaks: bool = True,input_protocol:str="current_labels",

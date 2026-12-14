@@ -53,6 +53,7 @@ class InitialStrategy(str, Enum):
     SHELXT = "shelxt"
     PROTEIN_CDE = "protein_cde"
     SMALL_MOLECULE = "small_molecule"
+    GRAPHAI = "graphai"
 
 
 def _strict(data: Any, keys: set[str], required: set[str] = frozenset()) -> dict:
@@ -147,6 +148,11 @@ class InitialRouteConfig:
     plop: tuple[int, ...] = ()
     protein: ProteinPhasingConfig | None = None
     timeout_s: float = 600.0
+    graphai_model: str = "10-v1"
+    graphai_cycles: int = 6
+    graphai_random_starts: int = 4
+    graphai_device: str = "auto"
+    graphai_weights_path: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "strategy", InitialStrategy(self.strategy))
@@ -163,6 +169,13 @@ class InitialRouteConfig:
             _positive(count, "PLOP count", integer=True)
         if self.protein is not None and not isinstance(self.protein, ProteinPhasingConfig):
             raise RouteConfigError("protein configuration must be typed")
+        if self.graphai_model not in {"10-v1", "20-v1-A", "20-v1-B"}:
+            raise RouteConfigError("unsupported GraPhAI model variant")
+        _positive(self.graphai_cycles, "graphai_cycles", integer=True)
+        if type(self.graphai_random_starts) is not int or not 0 <= self.graphai_random_starts <= 32:
+            raise RouteConfigError("graphai_random_starts must be an integer in [0, 32]")
+        if self.graphai_device not in {"auto", "cpu", "mps", "cuda"}:
+            raise RouteConfigError("invalid graphai_device")
 
     def to_dict(self):
         return {**asdict(self), "strategy": self.strategy.value,
@@ -314,6 +327,18 @@ def plan_initial_route(config: InitialRouteConfig, *, ins_path: Path, hkl_path: 
         steps.append(RouteStep(config.small_solver, ToolKind(config.small_solver), (stem,),
                                (stem + ".ins", stem + ".hkl"), (stem + ".res",)))
         warnings.append("small_molecule_direct_methods_do_not_establish_absolute_hand")
+    elif config.strategy is InitialStrategy.GRAPHAI:
+        if header.latt is None:
+            blockers.append("fixed_space_group_instructions_missing")
+        elif header.latt <= 0:
+            blockers.append("graphai_requires_centrosymmetric_space_group")
+        if not header.sfac or not header.unit or len(header.sfac) != len(header.unit):
+            blockers.append("declared_cell_contents_missing")
+        if header.hklf_format != 4:
+            blockers.append("graphai_requires_hklf4")
+        if not blockers:
+            prepared = ins_path.read_text(encoding="utf-8")
+        warnings.append("graphai_v1_neural_phasing_centrosymmetric_backup_engine")
     else:
         protein = config.protein
         if protein is None:
@@ -479,6 +504,44 @@ def execute_initial_route(plan: InitialRoutePlan, *, toolchain: Toolchain,
     if plan.prepared_ins is not None:
         (work / (stem + ".ins")).write_text(plan.prepared_ins)
         shutil.copyfile(work / "original.hkl", work / (stem + ".hkl"))
+    if config.strategy is InitialStrategy.GRAPHAI:
+        from crystalx_core.app.graphai_phasing import GraPhAIConfig, run_graphai_initial_solution
+        from crystalx_core.workflow.reconstruction import ReconstructionBlocked
+
+        g_cfg = GraPhAIConfig(
+            model_name=config.graphai_model,
+            weights_path=Path(config.graphai_weights_path) if config.graphai_weights_path else None,
+            device=config.graphai_device,
+            n_cycles=config.graphai_cycles,
+            n_random_starts=config.graphai_random_starts,
+        )
+        try:
+            g_out = run_graphai_initial_solution(
+                ins_path=work / (stem + ".ins"),
+                hkl_path=work / (stem + ".hkl"),
+                work_dir=work / "graphai",
+                config=g_cfg,
+            )
+        except ReconstructionBlocked as exc:
+            return result("BLOCKED", blockers=(str(exc),))
+        except Exception as exc:
+            return result("FAILED", blockers=(f"graphai_failed:{type(exc).__name__}:{exc}",))
+        evidence = {
+            **g_out.to_dict(),
+            "source": f"GraPhAI-{config.graphai_model}",
+            "paired_reflections_source": "documented_same_setting_input_HKL",
+            "original_reflections_preserved": sha256_file(g_out.paired_hkl_path) == dict(plan.input_hashes)["hkl"],
+            "n_atoms": g_out.placed_atom_count,
+            "n_peaks": g_out.trailing_q_peak_count,
+            "element_assignments_are_provisional": True,
+        }
+        return result(
+            "INITIAL_MODEL_READY",
+            seed=g_out.seed_path,
+            paired=g_out.paired_hkl_path,
+            fmt="shelx",
+            evidence=evidence,
+        )
     completed, written = {}, {}
     for index, step in enumerate(plan.steps):
         if cancel.cancelled:

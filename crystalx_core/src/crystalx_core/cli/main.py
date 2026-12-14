@@ -229,6 +229,45 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not require real programs (for testing the checker on the demo only).",
     )
+    setup = sub.add_parser(
+        "setup",
+        help="Inspect environment readiness or download SHA-256 verified neural weights into ~/.cache/crystalx/.",
+        description=(
+            "Reports local crystallographic tools (SHELX/PLATON), Python packages, GPU/MPS acceleration, "
+            "and cached model weights. By default prints status without touching the network; pass "
+            "--graphai, --weights, --crystalx-upstream, --link-local, or --all to install assets."
+        ),
+    )
+    setup.add_argument(
+        "--graphai",
+        nargs="*",
+        metavar="MODEL",
+        help="Download MIT GraPhAI-v1 weights into ~/.cache/crystalx/graphai/ (default: 10-v1; options: 10-v1, 20-v1-A, 20-v1-B).",
+    )
+    setup.add_argument(
+        "--weights",
+        action="store_true",
+        help="Download SHA-256 verified crystalx-heavy.pth and crystalx-hydro.pth from Hugging Face.",
+    )
+    setup.add_argument(
+        "--crystalx-upstream",
+        action="store_true",
+        help="Install the pinned upstream InternScience/CrystalX inference_repo model files into ~/.cache/crystalx/inference_repo/.",
+    )
+    setup.add_argument(
+        "--link-local",
+        type=Path,
+        default=None,
+        metavar="INFERENCE_REPO",
+        help="Copy an existing local inference_repo checkout into ~/.cache/crystalx/inference_repo/ (offline).",
+    )
+    setup.add_argument(
+        "--all",
+        action="store_true",
+        help="Download GraPhAI 10-v1, CrystalX heavy/hydro checkpoints, and pinned upstream inference_repo.",
+    )
+    setup.add_argument("--toolbox", type=Path, default=None, help="Optional local toolbox directory for tool discovery.")
+    setup.add_argument("--json", action="store_true", help="Machine-readable JSON output.")
     return parser
 
 
@@ -253,6 +292,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_solve(args)
         if args.command == "verify-run":
             return _cmd_verify_run(args)
+        if args.command == "setup":
+            return _cmd_setup(args)
     except CrystalXError as exc:
         print(f"error: {exc}", file=sys.stderr)
         for path in exc.evidence_paths:
@@ -507,6 +548,113 @@ def _cmd_merge_check(args: argparse.Namespace) -> int:
     for note in report.notes:
         print(f"  note: {note}")
     return 0 if report.may_merge else 1
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    from crystalx_core.app.assets import (
+        CRYSTALX_WEIGHT_SPECS,
+        default_inference_repo_cache_dir,
+        default_weights_cache_dir,
+        download_verified_file,
+        inspect_environment,
+        install_crystalx_upstream_source,
+    )
+    from crystalx_core.app.graphai_phasing import GRAPHAI_MODELS, default_graphai_cache_dir
+
+    actions: list[dict[str, str]] = []
+    repo_root = Path.cwd()
+
+    try:
+        graphai_models: list[str] = []
+        if args.all:
+            graphai_models.append("10-v1")
+        if args.graphai is not None:
+            requested = args.graphai if len(args.graphai) > 0 else ["10-v1"]
+            for m in requested:
+                if m not in GRAPHAI_MODELS:
+                    print(
+                        f"error: unknown GraPhAI model {m!r}; choose from {', '.join(sorted(GRAPHAI_MODELS))}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if m not in graphai_models:
+                    graphai_models.append(m)
+
+        for model_name in graphai_models:
+            spec = GRAPHAI_MODELS[model_name]
+            dest = default_graphai_cache_dir() / spec.filename
+            if not args.json:
+                print(f"Downloading GraPhAI {model_name} -> {dest} ...")
+            installed = download_verified_file(spec.url, dest, expected_sha256=spec.sha256)
+            actions.append({"asset": f"graphai:{model_name}", "status": "installed", "path": str(installed)})
+
+        if args.link_local is not None:
+            if not args.json:
+                print(f"Copying local inference_repo {args.link_local} -> {default_inference_repo_cache_dir()} ...")
+            installed = install_crystalx_upstream_source(local_source=args.link_local)
+            actions.append({"asset": "crystalx:inference_repo", "status": "linked_local", "path": str(installed)})
+        elif args.all or args.crystalx_upstream:
+            if not args.json:
+                print(f"Installing pinned upstream CrystalX inference_repo -> {default_inference_repo_cache_dir()} ...")
+            installed = install_crystalx_upstream_source()
+            actions.append({"asset": "crystalx:inference_repo", "status": "installed", "path": str(installed)})
+
+        if args.all or args.weights:
+            for kind, spec in CRYSTALX_WEIGHT_SPECS.items():
+                dest = default_weights_cache_dir() / spec.filename
+                if not args.json:
+                    print(f"Downloading {spec.filename} -> {dest} ...")
+                installed = download_verified_file(spec.url, dest, expected_sha256=spec.sha256)
+                actions.append({"asset": f"crystalx:{kind}", "status": "installed", "path": str(installed)})
+    except Exception as exc:
+        print(f"error: setup failed: {exc}", file=sys.stderr)
+        return 1
+
+    env = inspect_environment(repository=repo_root, toolbox=args.toolbox)
+    if args.json:
+        print(json.dumps({"actions": actions, "environment": env}, indent=2))
+        return 0
+
+    host = env["host"]
+    pkgs = env["packages"]
+    cx = env["crystalx_upstream"]
+    print(f"Host       : {host['system']} {host['arch']}")
+    print(f"Cache root : {env['cache_root']}")
+    print(
+        f"Python     : torch={'yes' if pkgs['torch'] else 'no'} "
+        f"(MPS={'yes' if pkgs['mps_available'] else 'no'}, CUDA={'yes' if pkgs['cuda_available'] else 'no'})  "
+        f"gemmi={'yes' if pkgs['gemmi'] else 'no'}  numpy={'yes' if pkgs['numpy'] else 'no'}  "
+        f"scipy={'yes' if pkgs['scipy'] else 'no'}"
+    )
+    print("\nCrystallographic executables:")
+    for name, info in env["tools"].items():
+        mark = "OK" if info["usable"] else info["diagnostic"]
+        detail = info["path"] or "(not found)"
+        print(f"  [{mark:>10}] {name:<15} {detail}")
+
+    print("\nMIT GraPhAI-v1 phasing checkpoints:")
+    for name, info in env["graphai"].items():
+        mark = "READY" if info["ready"] else "MISSING"
+        print(f"  [{mark:>7}] {name:<10} {info['path']}")
+
+    print("\nUpstream CrystalX element/hydrogen assets (fetched separately; never bundled):")
+    print(f"  [{'READY' if cx['inference_repo_ready'] else 'MISSING':>7}] inference_repo  {cx['inference_repo_path']}")
+    print(f"  [{'READY' if cx['heavy_weights_ready'] else 'MISSING':>7}] crystalx-heavy  {cx['heavy_weights_path']}")
+    print(f"  [{'READY' if cx['hydro_weights_ready'] else 'MISSING':>7}] crystalx-hydro  {cx['hydro_weights_path']}")
+
+    if not actions and (
+        not env["graphai"]["10-v1"]["ready"]
+        or not cx["heavy_weights_ready"]
+        or not cx["inference_repo_ready"]
+    ):
+        print("\nQuick install commands:")
+        if not env["graphai"]["10-v1"]["ready"]:
+            print("  crystalx setup --graphai 10-v1")
+        if not cx["heavy_weights_ready"] or not cx["hydro_weights_ready"]:
+            print("  crystalx setup --weights")
+        if not cx["inference_repo_ready"]:
+            print("  crystalx setup --crystalx-upstream   # or --link-local /path/to/inference_repo")
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -15,21 +15,43 @@ import shutil
 from pathlib import Path
 import time
 from collections import Counter
+from types import SimpleNamespace
 
 from crystalx_core.domain.candidate import Candidate, CandidateProvenance, Mutation, MutationKind
-from crystalx_core.domain.chemistry import ATOMIC_NUMBERS
+from crystalx_core.domain.chemistry import ATOMIC_NUMBERS, ChemicalPrior
+from crystalx_core.domain.chirality import assess_absolute_structure
 from crystalx_core.domain.ids import make_candidate_id
 from crystalx_core.domain.metrics import RefinementMetrics
 from crystalx_core.domain.onion import StageKind
 from crystalx_core.domain.result import StopReasonKind
+from crystalx_core.domain.symmetry import anchor_pseudo_symmetry, expand_space_group
 from crystalx_core.refinement.cycle import (
     FileRefinementResult, assign_to_model, checked_res, important_movement, important_sites,
     inference_input, refine_file, setting_key,prune_model, periodic_distance, cell_values,
     displacement_value,METALS,
 )
 from crystalx_core.refinement.adaptive import (AdaptivePolicy,propose_assignments,propose_pruning,
-    select_growth_peaks,geometry_summary, AssignmentProposal,metal_ripple_rejections)
+    select_growth_peaks,geometry_summary, AssignmentProposal, PruningProposal, metal_ripple_rejections)
 from crystalx_core.tools.runner import CancelToken, ResourceLimits
+from crystalx_core.workflow.blocks.acceptance_judge import (
+    evaluate_hand_resolution,
+    evaluate_stop,
+    judge_round,
+)
+from crystalx_core.workflow.blocks.density_map import (
+    MapPolicy,
+    compute_ghost_ratio,
+    compute_mirror_pair_diagnostic,
+    extract_density_map,
+)
+from crystalx_core.workflow.blocks.element_assigner import (
+    AssignmentPolicy,
+    apply_ledger_edits,
+    assign_atoms_only,
+    write_atoms_only_model,
+)
+from crystalx_core.workflow.blocks.peak_interpreter import GrowthPolicy, interpret_peaks
+from crystalx_core.workflow.blocks.q_ledger import QPeakLedger
 from crystalx_core.workflow.onion import StageControlStop, StageRequest, StageResult
 from crystalx_core.workflow.reconstruction import ReconstructionBlocked, digest
 from crystalx_core.workspace.hashing import sha256_file
@@ -76,8 +98,72 @@ class CyclePolicy:
     require_no_element_changes_for_stop: bool = True
     record_diagnostics: bool = False
     adaptive: AdaptivePolicy = field(default_factory=AdaptivePolicy)
+    texp_enabled: bool = False
+    texp_phase_count: int = 100
+    texp_ek: float = 1.5
+    texp_seed_elements: tuple[str, ...] = ()
+
+    cross_validate_growth: bool = False
+    free_set_seed: int = 42
+    growth_engine: str = "legacy"
+    heavy_atom_peak_floor: float = 0.90
+    anchor_pseudo_symmetry_tol_angstrom: float = 0.25
+    ghost_pair_tol_angstrom: float = 0.50
+    ghost_self_exclusion_angstrom: float = 0.80
+    ghost_suppression_enabled: bool = True
+    hand_resolution_max_rounds: int = 4
+    hand_unresolved_ghost_ratio_floor: float = 0.50
+    finishing_stage: bool = False
+    finishing_place_hydrogens: bool = True
+    finishing_run_platon: bool = False
+    finishing_cycles: int = 12
+    neighbor_cap_policy: str = "skip_call"
+    auto_scale_plan_peaks: bool = False
 
     def __post_init__(self):
+        if self.growth_engine not in ("legacy", "ledger_v1"):
+            raise ValueError("growth_engine must be legacy or ledger_v1")
+        if self.neighbor_cap_policy not in ("skip_call", "lock_dense_sites"):
+            raise ValueError("neighbor_cap_policy must be 'skip_call' or 'lock_dense_sites'")
+        for f_bool in ("finishing_stage", "finishing_place_hydrogens", "finishing_run_platon", "auto_scale_plan_peaks"):
+            if type(getattr(self, f_bool)) is not bool:
+                raise ValueError(f"{f_bool} must be boolean")
+        if type(self.finishing_cycles) is not int or not 1 <= self.finishing_cycles <= 50:
+            raise ValueError("finishing_cycles must be an integer in [1, 50]")
+        if (
+            isinstance(self.heavy_atom_peak_floor, bool)
+            or type(self.heavy_atom_peak_floor) not in (int, float)
+            or not math.isfinite(self.heavy_atom_peak_floor)
+            or self.heavy_atom_peak_floor <= 0
+        ):
+            raise ValueError("heavy_atom_peak_floor must be finite and positive")
+        for s2_name in (
+            "anchor_pseudo_symmetry_tol_angstrom",
+            "ghost_pair_tol_angstrom",
+            "ghost_self_exclusion_angstrom",
+            "hand_unresolved_ghost_ratio_floor",
+        ):
+            val = getattr(self, s2_name)
+            if isinstance(val, bool) or type(val) not in (int, float) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{s2_name} must be finite and positive")
+        if type(self.ghost_suppression_enabled) is not bool:
+            raise ValueError("ghost_suppression_enabled must be boolean")
+        if type(self.hand_resolution_max_rounds) is not int or self.hand_resolution_max_rounds < 1:
+            raise ValueError("hand_resolution_max_rounds must be a positive integer")
+        if type(self.cross_validate_growth) is not bool or type(self.free_set_seed) is not int or not 0 <= self.free_set_seed < 2**32:
+            raise ValueError("invalid cross-validation switch or split seed")
+        if type(self.texp_enabled) is not bool:
+            raise ValueError("TEXP enabled must be boolean")
+        if type(self.texp_phase_count) is not int or not 1 <= self.texp_phase_count <= 10000:
+            raise ValueError("TEXP reflection seed count must be in [1,10000]")
+        if type(self.texp_ek) not in (int,float) or not math.isfinite(self.texp_ek) or self.texp_ek <= 0:
+            raise ValueError("TEXP E threshold must be finite and positive")
+        if not isinstance(self.texp_seed_elements,(tuple,list)):
+            raise ValueError("TEXP seed elements must be an explicit metal list")
+        object.__setattr__(self,"texp_seed_elements",tuple(self.texp_seed_elements))
+        if (len(set(self.texp_seed_elements)) != len(self.texp_seed_elements)
+                or not set(self.texp_seed_elements) <= METALS):
+            raise ValueError("TEXP seed elements must be distinct canonical metals")
         from crystalx_core.refinement.shelxl import RefinementSettings
         RefinementSettings(method=self.refinement_method, damp_factor=self.damp_factor,
                            damp_shift_esd_limit=self.damp_shift_esd_limit)
@@ -181,7 +267,15 @@ class RefinementCycleExecutor:
                  candidate_elements: tuple[str, ...], cancel: CancelToken,
                  synthetic: bool, clock=time.monotonic, started: float | None = None,
                  original_ins_path:Path|None=None,initial_labels:dict[str,str]|None=None,
-                 original_ins_sha256:str|None=None):
+                 original_ins_sha256:str|None=None,refiner=None,free_set=None,
+                 prior: ChemicalPrior | None = None,
+                 has_unmerged_friedel_pairs: bool | None = None,
+                 ins_merg_code: int | None = None,
+                 anchor_site_ids: tuple[str, ...] = ()):
+        self.free_set=free_set
+        if policy.cross_validate_growth != (free_set is not None):
+            raise ReconstructionBlocked("free_set_required_by_growth_policy")
+        self.refiner=refiner
         self.state, self.assigner, self.adapter, self.policy = state, assigner, adapter, policy
         self.candidate_elements, self.cancel, self.synthetic = candidate_elements, cancel, synthetic
         self.clock, self.started = clock, clock() if started is None else started
@@ -192,7 +286,19 @@ class RefinementCycleExecutor:
             raise ReconstructionBlocked("original_instruction_staged_hash_differs_from_upload")
         self.initial_labels=dict(initial_labels or {})
         self.initial_labels_sha=digest(self.initial_labels)
-        self.baseline_site_ids=tuple(a.label for a in self._read_model(state.model_path).atoms)
+        initial_model = self._read_model(state.model_path)
+        self.baseline_site_ids=tuple(a.label for a in initial_model.atoms)
+        self.prior = prior or ChemicalPrior()
+        self.has_unmerged_friedel_pairs = has_unmerged_friedel_pairs
+        self.ins_merg_code = ins_merg_code
+        if anchor_site_ids:
+            self.anchor_site_ids = tuple(anchor_site_ids)
+        elif state.locked_sites:
+            self.anchor_site_ids = tuple(state.locked_sites)
+        elif initial_model.atoms and all(initial_model.element_of(a) in METALS for a in initial_model.atoms):
+            self.anchor_site_ids = self.baseline_site_ids
+        else:
+            self.anchor_site_ids = ()
         self.current_sha = sha256_file(state.model_path)
         self.pending = None
         self._transaction_stage = None
@@ -200,6 +306,44 @@ class RefinementCycleExecutor:
         self._stage_entry = None
         self._transaction_aborted = False
         self._commit_started = False
+        self._ledger_meta = None
+        self.crystalx_skipped_neighbor_cap_count = 0
+        if (
+            self.policy.growth_engine == "ledger_v1"
+            and self.state.result is not None
+            and "best_r1" not in self.state.adaptive_state
+        ):
+            self.state.adaptive_state["best_r1"] = float(self.state.result.r1)
+
+    def _current_pseudo_ops(self, model):
+        """Recompute anchor pseudo-symmetry dynamically from current model coordinates (tracks polar drift)."""
+        if (
+            self.policy.growth_engine != "ledger_v1"
+            or not self.policy.ghost_suppression_enabled
+            or not self.anchor_site_ids
+            or not model.header.cell
+            or model.header.latt is None
+        ):
+            return (), None
+        anchor_cf = {s.casefold() for s in self.anchor_site_ids}
+        anchors = [
+            (model.element_of(a), (a.x, a.y, a.z))
+            for a in model.atoms
+            if a.label.casefold() in anchor_cf
+        ]
+        if not anchors:
+            return (), None
+        try:
+            ops = expand_space_group(model.header.latt, model.header.symm, include_centring=True)
+            rep = anchor_pseudo_symmetry(
+                cell_values(model.header.cell),
+                ops,
+                anchors,
+                tol_angstrom=self.policy.anchor_pseudo_symmetry_tol_angstrom,
+            )
+            return rep.extra_operations, rep
+        except Exception:
+            return (), None
 
     def check(self):
         if self.cancel.cancelled:
@@ -236,7 +380,271 @@ class RefinementCycleExecutor:
             raise ReconstructionBlocked("anisotropic_nonmetal_outside_explicit_metal_policy")
         return model
 
+    def _prepare_ledger_trial(self, request, current, directory, level):
+        """Block 2 + Block 3 + Block 4 trial preparation under growth_engine='ledger_v1'."""
+        state = self.state
+        policy = self.policy
+        basis = setting_key(current, self.hkl_sha)
+        rel = lambda path: str(path.relative_to(request.workspace.layout.root))
+
+        pseudo_ops, pseudo_report = self._current_pseudo_ops(current)
+        if pseudo_report is not None and pseudo_report.has_extra_improper:
+            request.workspace.write_json(
+                rel(directory / "anchor-pseudo-symmetry.json"),
+                pseudo_report.to_record(),
+            )
+
+        map_policy = MapPolicy(
+            metal_ripple_radius_angstrom=(
+                policy.metal_ripple_exclusion_angstrom
+                if policy.metal_ripple_exclusion_angstrom > 0
+                else 1.20
+            )
+        )
+        density = extract_density_map(
+            current,
+            policy=map_policy,
+            candidate_elements=self.candidate_elements,
+            pseudo_ops=pseudo_ops,
+            anchor_site_ids=self.anchor_site_ids,
+            ghost_pair_tol_angstrom=policy.ghost_pair_tol_angstrom,
+            self_ghost_exclusion_angstrom=policy.ghost_self_exclusion_angstrom,
+        )
+        request.workspace.write_json(rel(directory / "density-map.json"), density.to_dict())
+
+        prior_ledger = QPeakLedger.from_dict(state.adaptive_state.get("q_ledger"))
+        provisional_ids = tuple(state.adaptive_state.get("provisional_site_ids", ()))
+        demote_streaks = dict(state.adaptive_state.get("demote_streaks", {}))
+        retired = tuple(state.adaptive_state.get("retired_site_ids", ()))
+        hand_state = dict(state.adaptive_state.get("hand_state", {}))
+
+        if level == 3:
+            import gemmi
+            from crystalx_core.refinement.adaptive import _symmetry_fractional
+
+            next_ledger, _ = prior_ledger.update_from_density(
+                density,
+                model=current,
+                round_number=state.attempts,
+                cell=cell_values(current.header.cell),
+                operations=_symmetry_fractional(current, gemmi),
+            )
+            request.workspace.write_json(
+                rel(directory / "growth-selection.json"),
+                {
+                    "enabled": False,
+                    "mode": "backoff_pure_refinement",
+                    "q_ledger_summary": next_ledger.summary_counts(),
+                    "decisions": [
+                        {
+                            "peak_id": p.label,
+                            "height": p.height,
+                            "decision": "reject",
+                            "reason": "backoff_pure_refinement",
+                        }
+                        for p in current.q_peaks
+                    ],
+                },
+            )
+            request.workspace.write_json(rel(directory / "q-ledger.json"), next_ledger.to_dict())
+            inference_path = directory / "inference-input.res"
+            write_atoms_only_model(
+                current,
+                inference_path,
+                allow_anisotropic_metals=policy.anisotropic_metals,
+            )
+            if setting_key(self._read_model(inference_path), self.hkl_sha) != basis:
+                raise ReconstructionBlocked("inference_preparation_changed_reflection_settings")
+            proposed_path = directory / "assigned.res"
+            shutil.copyfile(inference_path, proposed_path)
+            next_state = deepcopy(state.adaptive_state)
+            next_state["q_ledger"] = next_ledger.to_dict()
+            pruning = PruningProposal(
+                (),
+                deepcopy(state.adaptive_state),
+                {"enabled": False, "mode": "backoff_pure_refinement"},
+            )
+            proposal = AssignmentProposal({}, next_state, {"mode": "pure_refinement_no_assignment"})
+            self._ledger_meta = {
+                "on_atom_feedback_count": len(density.atom_feedback),
+                "max_truncated_nodes": 0,
+                "crystalx_skipped_neighbor_cap": None,
+                "pseudo_ops_count": len(pseudo_ops),
+                "ghost_pairs_resolved": [],
+                "hand_choice_status": hand_state.get("hand_choice_status", "not_applicable"),
+            }
+            return pruning, None, proposal, proposed_path, {"changes": []}, (), inference_path
+
+        growth_policy = GrowthPolicy(
+            max_new_peaks_per_round=0 if level >= 2 else policy.max_new_peaks_per_round,
+            minimum_peak_height=policy.minimum_peak_height,
+            heavy_atom_peak_floor=policy.heavy_atom_peak_floor,
+            relative_peak_height_fraction=policy.adaptive.growth_relative_peak_height,
+            clash_distance_angstrom=max(policy.minimum_peak_distance_angstrom, 1.10),
+            ghost_pair_tol_angstrom=policy.ghost_pair_tol_angstrom,
+            ghost_self_exclusion_angstrom=policy.ghost_self_exclusion_angstrom,
+            ghost_suppression_enabled=policy.ghost_suppression_enabled,
+        )
+        growth, next_ledger, next_streaks = interpret_peaks(
+            current,
+            density,
+            prior_ledger,
+            round_number=state.attempts,
+            policy=growth_policy,
+            locked_sites=state.locked_sites,
+            baseline_site_ids=self.baseline_site_ids,
+            provisional_site_ids=provisional_ids,
+            reserved_site_ids=retired,
+            demote_streaks=demote_streaks,
+            demote_enabled=(level == 0),
+            max_new_peaks=0 if level >= 2 else policy.max_new_peaks_per_round,
+            pseudo_ops=pseudo_ops,
+            prior=self.prior,
+            hand_state=hand_state,
+        )
+        pruning = PruningProposal(
+            growth.demoted_site_ids,
+            deepcopy(state.adaptive_state),
+            {
+                "enabled": level == 0,
+                "mode": "ledger_v1_added_site_demotion",
+                "demoted_sites": [item.to_dict() for item in growth.demote_sites],
+                "demote_streaks": next_streaks,
+            },
+        )
+        request.workspace.write_json(rel(directory / "pruning-proposal.json"), pruning.evidence)
+        request.workspace.write_json(
+            rel(directory / "growth-selection.json"),
+            growth.to_record(ledger_summary=next_ledger.summary_counts()),
+        )
+
+        working = current
+        if growth.demoted_site_ids:
+            pruned_path = directory / "pruned-input.res"
+            archive = prune_model(
+                current,
+                pruned_path,
+                growth.demoted_site_ids,
+                protected_site_ids=state.locked_sites,
+                allow_anisotropic_metals=policy.anisotropic_metals,
+            )
+            request.workspace.write_json(rel(directory / "deleted-sites.json"), archive)
+            working = self._read_model(pruned_path)
+
+        inference_path = directory / "inference-input.res"
+
+        def _before_inference():
+            state.inference_calls += 1
+            request.workspace.write_json(
+                rel(directory / "in-flight.json"),
+                {
+                    "attempts": state.attempts,
+                    "inference_calls": state.inference_calls,
+                    "tool_calls": state.tool_calls,
+                    "accepted_model_sha256": self.current_sha,
+                    "scientifically_validated": False,
+                },
+            )
+
+        def _checkpoint():
+            self.check()
+            request.checkpoint()
+
+        block_assign = assign_atoms_only(
+            working,
+            atoms_only_path=inference_path,
+            assigner=self.assigner,
+            density=density,
+            candidate_elements=self.candidate_elements,
+            locked_sites=state.locked_sites,
+            provisional_site_ids=provisional_ids,
+            adaptive_policy=policy.adaptive,
+            adaptive_state=state.adaptive_state,
+            inference_protocol=policy.inference_protocol,
+            inference_seed=policy.inference_seed,
+            original_ins_path=self.original_ins_path,
+            original_ins_sha256=self.original_ins_sha,
+            initial_labels=self.initial_labels,
+            minimum_probability=policy.minimum_assignment_probability,
+            allow_anisotropic_metals=policy.anisotropic_metals,
+            synthetic=self.synthetic,
+            policy=AssignmentPolicy(
+                minimum_probability=policy.minimum_assignment_probability,
+                neighbor_cap_policy=policy.neighbor_cap_policy,
+            ),
+            round_number=state.attempts,
+            before_inference=_before_inference,
+            checkpoint_fn=_checkpoint,
+        )
+        if setting_key(self._read_model(inference_path), self.hkl_sha) != basis:
+            raise ReconstructionBlocked("inference_preparation_changed_reflection_settings")
+        if block_assign.assignment is not None:
+            request.workspace.write_json(
+                rel(directory / "inference.json"),
+                block_assign.assignment.to_record(),
+            )
+        if block_assign.neighbor_cap_skip is not None:
+            request.workspace.write_json(
+                rel(directory / "crystalx-skipped-neighbor-cap.json"),
+                block_assign.neighbor_cap_skip,
+            )
+        request.workspace.write_json(rel(directory / "assignment-policy.json"), block_assign.evidence)
+
+        for site_id in block_assign.newly_confirmed_ids:
+            next_ledger = next_ledger.mark_confirmed(site_id, state.attempts)
+        request.workspace.write_json(rel(directory / "q-ledger.json"), next_ledger.to_dict())
+
+        next_provisional_ids = tuple(
+            sorted(
+                (set(block_assign.edge_provisional_ids) | {item.site_id for item in growth.add_sites})
+                - set(growth.demoted_site_ids)
+            )
+        )
+        next_retired = tuple(sorted(set(retired) | set(growth.demoted_site_ids)))
+        next_hand_state = dict(hand_state)
+        if growth.hand_choice_status != "not_applicable":
+            next_hand_state["hand_choice_status"] = growth.hand_choice_status
+        next_state = deepcopy(block_assign.adaptive_state)
+        next_state["retired_site_ids"] = next_retired
+        next_state["q_ledger"] = next_ledger.to_dict()
+        next_state["provisional_site_ids"] = next_provisional_ids
+        next_state["demote_streaks"] = next_streaks
+        next_state["hand_state"] = next_hand_state
+
+        proposal = AssignmentProposal(block_assign.element_overrides, next_state, block_assign.evidence)
+        proposed_path = directory / "assigned.res"
+        edits = apply_ledger_edits(
+            working,
+            proposed_path,
+            element_overrides=block_assign.element_overrides,
+            add_sites=growth.add_sites,
+            candidate_elements=self.candidate_elements,
+            locked_sites=state.locked_sites,
+            allow_anisotropic_metals=policy.anisotropic_metals,
+        )
+        if setting_key(self._read_model(proposed_path), self.hkl_sha) != basis:
+            raise ReconstructionBlocked("assignment_changed_reflection_settings")
+        self._ledger_meta = {
+            "on_atom_feedback_count": len(density.atom_feedback),
+            "max_truncated_nodes": block_assign.max_truncated_nodes,
+            "crystalx_skipped_neighbor_cap": block_assign.neighbor_cap_skip,
+            "pseudo_ops_count": len(pseudo_ops),
+            "ghost_pairs_resolved": list(growth.ghost_pairs_resolved),
+            "hand_choice_status": growth.hand_choice_status,
+        }
+        return (
+            pruning,
+            block_assign.assignment,
+            proposal,
+            proposed_path,
+            edits,
+            growth.selected_peak_ids,
+            inference_path,
+        )
+
     def _prepare_trial(self, request, current, directory, level):
+        if self.policy.growth_engine == "ledger_v1":
+            return self._prepare_ledger_trial(request, current, directory, level)
         state = self.state
         policy = self.policy
         if level:
@@ -424,12 +832,16 @@ class RefinementCycleExecutor:
             trial_directory.mkdir(parents=True, exist_ok=True)
             pruning, assignment, proposal, proposed_path, edits, selected, inference_path = self._prepare_trial(
                 request, current, trial_directory, level)
-            proposal_key = digest({"base": base_key, "proposed": self._model_key(self._read_model(proposed_path)),
-                                   "cycles": policy.shelxl_cycles, "plan_peaks": policy.plan_peaks,
-                                   "fourier_map":policy.fourier_map,"anisotropic_metals":policy.anisotropic_metals,
-                                   "metal_ripple_exclusion_angstrom":policy.metal_ripple_exclusion_angstrom,
-                                   "method": method, "locked_sites": state.locked_sites, "damp_factor": policy.damp_factor,
-                                   "damp_shift_esd_limit": policy.damp_shift_esd_limit})
+            proposal_payload = {"base": base_key, "proposed": self._model_key(self._read_model(proposed_path)),
+                                "cycles": policy.shelxl_cycles, "plan_peaks": policy.plan_peaks,
+                                "fourier_map":policy.fourier_map,"anisotropic_metals":policy.anisotropic_metals,
+                                "metal_ripple_exclusion_angstrom":policy.metal_ripple_exclusion_angstrom,
+                                "method": method, "locked_sites": state.locked_sites, "damp_factor": policy.damp_factor,
+                                "damp_shift_esd_limit": policy.damp_shift_esd_limit}
+            if policy.growth_engine != "legacy":
+                proposal_payload["growth_engine"] = policy.growth_engine
+                proposal_payload["heavy_atom_peak_floor"] = policy.heavy_atom_peak_floor
+            proposal_key = digest(proposal_payload)
             action_sets = {"deleted_site_ids": pruning.site_ids,
                            "element_and_growth_changes": edits["changes"]}
             action_key = self._action_key(action_sets)
@@ -445,6 +857,11 @@ class RefinementCycleExecutor:
                 "reason": "recent_rejected_action_set" if recent_action else "exact_rejected_proposal"})
             self.check(); request.checkpoint()
             level += 1
+        if (
+            policy.growth_engine == "ledger_v1"
+            and (self._ledger_meta or {}).get("crystalx_skipped_neighbor_cap") is not None
+        ):
+            self.crystalx_skipped_neighbor_cap_count += 1
         request.workspace.write_json(str((directory/"proposal-identity.json").relative_to(request.workspace.layout.root)),
             {"proposal_sha256": proposal_key, "base_model_key": base_key, "action_sets": action_sets,
              "backoff_level": level, "skipped_duplicates": skipped, "action_set_sha256": action_key, "inference_executed": assignment is not None})
@@ -454,13 +871,66 @@ class RefinementCycleExecutor:
         request.before_call(); state.tool_calls += 1
         request.workspace.write_json(str((directory/"tool-call-reservation.json").relative_to(request.workspace.layout.root)),
             {"tool_calls":state.tool_calls,"attempts":state.attempts,"input_sha256":sha256_file(proposed_path)})
-        result = refine_file(model_path=proposed_path,hkl_path=state.hkl_path,directory=directory/"shelxl",
-            adapter=self.adapter,cycles=policy.shelxl_cycles,plan_peaks=policy.plan_peaks,
+        refiner=self.refiner or refine_file
+        effective_plan_peaks = (
+            max(policy.plan_peaks, min(80, max(20, len(current.atoms) // 4)))
+            if policy.auto_scale_plan_peaks
+            else policy.plan_peaks
+        )
+        refine_args = dict(hkl_path=state.hkl_path,
+            adapter=self.adapter,cycles=policy.shelxl_cycles,plan_peaks=effective_plan_peaks,
             fourier_map=policy.fourier_map,anisotropic_metals=policy.anisotropic_metals,
             method=method,damp_factor=policy.damp_factor,damp_shift_esd_limit=policy.damp_shift_esd_limit,
             timeout_s=min(policy.trial_timeout_s,policy.max_wall_seconds-self.check()),cancel=self.cancel,
             locked_sites=state.locked_sites,limits=ResourceLimits(cpu_seconds=max(1,math.ceil(policy.trial_timeout_s*(os.cpu_count() or 1))),
                 max_file_bytes=128*1024*1024,max_open_files=256))
+        if self.free_set is not None:
+            if self.hkl_sha != self.free_set.flagged_sha256:
+                raise ReconstructionBlocked("free_set_flagged_file_changed")
+            refine_args["use_free_flags"] = True
+        result = refiner(model_path=proposed_path,directory=directory/getattr(self.refiner,"directory_name","shelxl"),**refine_args)
+        gate_record = None
+        calls_used = 1
+        if self.free_set is not None:
+            from crystalx_core.refinement.free_set import score_result, paired_decision, geometry_violations
+            trial_terms, trial_score = score_result(result, self.free_set)
+            gate_record = {"split_sha256":self.free_set.split_sha256, "growth_proposed":bool(added),
+                           "trial":trial_score, "scored_trial_model_sha256":sha256_file(result.model_path)}
+            if added:
+                self.check(); request.checkpoint(); request.before_call()
+                state.tool_calls += 1
+                calls_used += 1
+                refine_args["timeout_s"] = min(policy.trial_timeout_s,policy.max_wall_seconds-self.check())
+                control = refiner(model_path=state.model_path,directory=directory/"paired-control",**refine_args)
+                control_terms, control_score = score_result(control,self.free_set)
+                decision = paired_decision(control_terms,trial_terms,seed=policy.free_set_seed)
+                control_issues=geometry_violations(self._read_model(control.model_path),policy.adaptive)
+                trial_issues=geometry_violations(self._read_model(result.model_path),policy.adaptive)
+                new_issues={key:sorted(set(items)-set(control_issues[key])) for key,items in trial_issues.items()}
+                geometrically_supported=not any(new_issues.values())
+                gate_record.update(control=control_score,control_model_sha256=sha256_file(control.model_path),
+                    new_geometry_or_u_violations=new_issues,geometry_passed=geometrically_supported,**decision)
+                if policy.max_refinement_net_shift_angstrom is not None:
+                    trial=self._read_model(proposed_path)
+                    max_move=important_movement(trial,self._read_model(result.model_path),tuple(a.label for a in trial.atoms))
+                    gate_record["trial_displacement_passed"]=max_move is not None and max_move<=policy.max_refinement_net_shift_angstrom
+                retain_trial=decision["accepted"] and geometrically_supported and gate_record.get("trial_displacement_passed",True)
+                best_r1_for_gate = state.adaptive_state.get("best_r1") if policy.growth_engine == "ledger_v1" else None
+                working_fit_passed=(
+                    (state.result is None or result.r1<=state.result.r1+policy.max_r1_regression)
+                    and (best_r1_for_gate is None or result.r1<=best_r1_for_gate+policy.max_r1_regression)
+                )
+                retain_trial=retain_trial and working_fit_passed
+                gate_record.update(free_metric_rule_passed=decision["accepted"],working_fit_passed=working_fit_passed,
+                    accepted=retain_trial,selected_arm="growth" if retain_trial else "pure_refinement")
+                if not retain_trial:
+                    result=control
+                    proposed_path=state.model_path
+                    added=0
+                    pruning=replace(pruning,site_ids=())
+                    proposal=replace(proposal,state=deepcopy(state.adaptive_state))
+                    edits={"changes":[]}
+            request.workspace.write_json(f"cycles/round-{state.attempts:03d}/free-set.json",gate_record)
         self.check(); request.checkpoint()
         returned = self._read_model(result.model_path)
         trial_model = self._read_model(proposed_path)
@@ -488,28 +958,122 @@ class RefinementCycleExecutor:
                 uiso_consistency(returned,policy=policy.adaptive,state=proposal.state))
         if setting_key(returned,self.hkl_sha)!=basis:
             raise ReconstructionBlocked("refinement_changed_accepted_reflection_settings")
-        delta_r = abs(result.r1-state.result.r1) if state.result else None
-        common={a.label for a in current.atoms}&{a.label for a in returned.atoms}
-        monitored=tuple(key for key in state.important_sites if key in common)
-        if policy.stopping_policy=="movable_and_growth":
-            monitored=tuple(key for key in monitored if key not in state.locked_sites)
-            if not monitored:
-                monitored=tuple(a.label for a in returned.atoms if a.label in common and a.label not in state.locked_sites
-                    and returned.element_of(a)!="H")
-        movement = important_movement(current,returned,monitored) if state.result and monitored else None
-        before_elements={a.label:current.element_of(a) for a in current.atoms}
-        after_elements={a.label:returned.element_of(a) for a in returned.atoms}
-        same_important_elements=all(before_elements[key]==after_elements[key] for key in monitored)
         changed=sum(item["from"]!="Q_PEAK" for item in edits["changes"])
-        quiet_rounds=state.rounds_without_accepted_sites+1 if added==0 and not pruning.site_ids else 0
-        stable = (delta_r is not None and delta_r <= policy.r1_tolerance and movement is not None
-                  and movement <= policy.coordinate_tolerance_angstrom and same_important_elements)
-        if policy.stopping_policy=="movable_and_growth":
-            stable=stable and quiet_rounds>=2 and not pruning.site_ids
-        if policy.require_no_element_changes_for_stop:stable=stable and changed==0
-        reject_r1 = state.result is not None and result.r1 > state.result.r1 + policy.max_r1_regression
-        reject_displacement = bool(over_limit_sites)
-        reject = reject_r1 or reject_displacement
+        hand_check = None
+        ghost_ratio = None
+        flack_verdict = None
+        ret_diag = ()
+        if policy.growth_engine == "ledger_v1":
+            ledger_obj = QPeakLedger.from_dict(proposal.state.get("q_ledger"))
+            hand_state_next = dict(proposal.state.get("hand_state", {}))
+            if getattr(result, "flack", None) is not None or self.has_unmerged_friedel_pairs is not None:
+                enantiopure_flag, _ = self.prior.is_enantiopure() if self.prior is not None else (False, "")
+                flack_verdict = assess_absolute_structure(
+                    SimpleNamespace(flack=result.flack) if getattr(result, "flack", None) is not None else None,
+                    enantiopure=enantiopure_flag,
+                    has_unmerged_friedel_pairs=self.has_unmerged_friedel_pairs,
+                    ins_merg_code=self.ins_merg_code,
+                )
+            ret_pseudo_ops, _ = self._current_pseudo_ops(returned)
+            if ret_pseudo_ops:
+                ret_diag = compute_mirror_pair_diagnostic(
+                    returned,
+                    pseudo_ops=ret_pseudo_ops,
+                    anchor_site_ids=self.anchor_site_ids,
+                    pair_tol_angstrom=policy.ghost_pair_tol_angstrom,
+                    self_ghost_exclusion_angstrom=policy.ghost_self_exclusion_angstrom,
+                )
+                ghost_ratio = compute_ghost_ratio(
+                    returned,
+                    pseudo_ops=ret_pseudo_ops,
+                    anchor_site_ids=self.anchor_site_ids,
+                    fcf_path=getattr(result, "fcf_path", None),
+                    pair_tol_angstrom=policy.ghost_pair_tol_angstrom,
+                    self_ghost_exclusion_angstrom=policy.ghost_self_exclusion_angstrom,
+                )
+                prior_ratios = tuple(
+                    float(v) for v in hand_state_next.get("ghost_ratios", ()) if isinstance(v, (int, float))
+                )
+                hand_check = evaluate_hand_resolution(
+                    round_number=state.attempts,
+                    diagnostics=ret_diag,
+                    ghost_ratio=ghost_ratio,
+                    prior_ghost_ratios=prior_ratios,
+                    flack_verdict=flack_verdict,
+                    min_rounds_before_stop=policy.hand_resolution_max_rounds,
+                    unresolved_ghost_ratio_floor=policy.hand_unresolved_ghost_ratio_floor,
+                )
+                if hand_check.ghost_ratio is not None:
+                    hand_state_next["ghost_ratios"] = [*prior_ratios, float(hand_check.ghost_ratio)]
+                hand_state_next["last_hand_resolution"] = hand_check.to_dict()
+                proposal.state["hand_state"] = hand_state_next
+                request.workspace.write_json(
+                    f"cycles/round-{state.attempts:03d}/hand-resolution.json",
+                    {
+                        "hand_resolution": hand_check.to_dict(),
+                        "ghost_ratio": asdict(ghost_ratio) if ghost_ratio is not None else None,
+                        "mirror_pair_diagnostics": [asdict(d) for d in ret_diag],
+                        "absolute_structure": flack_verdict.to_dict() if flack_verdict is not None else None,
+                    },
+                )
+            stop_eval = evaluate_stop(
+                current_model=current,
+                returned_model=returned,
+                base_result=state.result,
+                trial_result=result,
+                important_site_ids=state.important_sites,
+                locked_sites=state.locked_sites,
+                added_count=added,
+                demoted_count=len(pruning.site_ids),
+                element_change_count=changed,
+                prior_quiet_rounds=state.rounds_without_accepted_sites,
+                stopping_policy=policy.stopping_policy,
+                r1_tolerance=policy.r1_tolerance,
+                coordinate_tolerance_angstrom=policy.coordinate_tolerance_angstrom,
+                require_no_element_changes=policy.require_no_element_changes_for_stop,
+                ledger=ledger_obj,
+                hand_resolution=hand_check,
+                absolute_structure=flack_verdict,
+            )
+            delta_r = stop_eval.delta_r1
+            monitored = stop_eval.monitored_site_ids
+            movement = stop_eval.movement_angstrom
+            quiet_rounds = stop_eval.quiet_rounds
+            stable = stop_eval.stable_transition
+            best_r1 = state.adaptive_state.get("best_r1")
+            verdict = judge_round(
+                base_result=state.result,
+                trial_result=result,
+                over_limit_site_ids=tuple(over_limit_sites),
+                max_r1_regression=policy.max_r1_regression,
+                best_r1=best_r1,
+                is_growth_round=(added > 0),
+            )
+            reject_r1 = verdict.reject_r1
+            reject_displacement = verdict.reject_displacement
+            reject = verdict.reject
+        else:
+            delta_r = abs(result.r1-state.result.r1) if state.result else None
+            common={a.label for a in current.atoms}&{a.label for a in returned.atoms}
+            monitored=tuple(key for key in state.important_sites if key in common)
+            if policy.stopping_policy=="movable_and_growth":
+                monitored=tuple(key for key in monitored if key not in state.locked_sites)
+                if not monitored:
+                    monitored=tuple(a.label for a in returned.atoms if a.label in common and a.label not in state.locked_sites
+                        and returned.element_of(a)!="H")
+            movement = important_movement(current,returned,monitored) if state.result and monitored else None
+            before_elements={a.label:current.element_of(a) for a in current.atoms}
+            after_elements={a.label:returned.element_of(a) for a in returned.atoms}
+            same_important_elements=all(before_elements[key]==after_elements[key] for key in monitored)
+            quiet_rounds=state.rounds_without_accepted_sites+1 if added==0 and not pruning.site_ids else 0
+            stable = (delta_r is not None and delta_r <= policy.r1_tolerance and movement is not None
+                      and movement <= policy.coordinate_tolerance_angstrom and same_important_elements)
+            if policy.stopping_policy=="movable_and_growth":
+                stable=stable and quiet_rounds>=2 and not pruning.site_ids
+            if policy.require_no_element_changes_for_stop:stable=stable and changed==0
+            reject_r1 = state.result is not None and result.r1 > state.result.r1 + policy.max_r1_regression
+            reject_displacement = bool(over_limit_sites)
+            reject = reject_r1 or reject_displacement
         inference_model=self._read_model(inference_path) if assignment is not None else None
         import json
         growth_record=json.loads((trial_directory/"growth-selection.json").read_text())
@@ -542,6 +1106,27 @@ class RefinementCycleExecutor:
             "stable_transition":stable,"scientifically_validated":False,
             "decision":"REJECT_REFINEMENT_DISPLACEMENT" if reject_displacement else "REJECT_R_REGRESSION" if reject_r1 else "RETAIN_UNVALIDATED_PENDING_CONTROLLER",
             "model_path":str(result.model_path.relative_to(request.workspace.layout.root))}
+        if gate_record is not None:
+            entry["free_set_evaluation"] = gate_record
+        if policy.growth_engine == "ledger_v1":
+            meta = self._ledger_meta or {}
+            entry["growth_engine"] = "ledger_v1"
+            entry["q_ledger_summary"] = stop_eval.ledger_summary
+            entry["on_atom_feedback_count"] = meta.get("on_atom_feedback_count", 0)
+            entry["provisional_site_count"] = len(proposal.state.get("provisional_site_ids", ()))
+            entry["max_truncated_nodes"] = meta.get("max_truncated_nodes", 0)
+            entry["best_r1_before_round"] = best_r1
+            entry["reject_cumulative_r1"] = verdict.reject_cumulative_r1
+            entry["crystalx_skipped_neighbor_cap"] = meta.get("crystalx_skipped_neighbor_cap")
+            entry["crystalx_skipped_neighbor_cap_count"] = self.crystalx_skipped_neighbor_cap_count
+            entry["ghost_pairs_resolved"] = meta.get("ghost_pairs_resolved", [])
+            entry["hand_choice_status"] = meta.get("hand_choice_status", "not_applicable")
+            if hand_check is not None:
+                entry["hand_resolution"] = hand_check.to_dict()
+            if ghost_ratio is not None:
+                entry["ghost_ratio"] = asdict(ghost_ratio)
+            if flack_verdict is not None:
+                entry["absolute_structure"] = flack_verdict.to_dict()
         state.history.append(entry)
         self._stage_entry = entry
         request.workspace.write_json(str((directory/"decision.json").relative_to(request.workspace.layout.root)),entry)
@@ -568,7 +1153,7 @@ class RefinementCycleExecutor:
                 entry["decision"] = "BLOCK_UNSUPPORTED_ANCHORS"
                 state.stop_code = "anchor_displacement_unsupported"
                 request.workspace.write_json(f"cycles/round-{state.attempts:03d}/decision.json", entry, allow_replace=True)
-                return StageResult(attempts_used=1, tool_calls_used=1, requires_human_review=True, summary=state.stop_code)
+                return StageResult(attempts_used=1, tool_calls_used=calls_used, requires_human_review=True, summary=state.stop_code)
         candidate_id = make_candidate_id(request.workspace.next_candidate_index())
         candidate = Candidate(candidate_id,CandidateProvenance(datetime.now(timezone.utc).isoformat(),
             request.stage.stage_id,parent_id=request.input_candidate.candidate_id if request.input_candidate else None,
@@ -587,9 +1172,14 @@ class RefinementCycleExecutor:
             state.stable_count = 0
         else:
             self.pending = (result,entry,stable,str(candidate_id),proposal.state,quiet_rounds,next_locked_sites)
+        rollback_reason = (
+            verdict.rollback_reason
+            if policy.growth_engine == "ledger_v1"
+            else ("net refinement displacement exceeded the configured experimental limit" if reject_displacement else "R1 regressed beyond the configured development limit" if reject_r1 else "")
+        )
         return StageResult(candidates=(candidate,),accepted_candidate_id=None if reject else candidate_id,
-            should_rollback=reject,rollback_reason=("net refinement displacement exceeded the configured experimental limit" if reject_displacement else "R1 regressed beyond the configured development limit" if reject_r1 else ""),
-            attempts_used=1,tool_calls_used=1,failures_used=int(reject),new_atoms_added=added,
+            should_rollback=reject,rollback_reason=rollback_reason,
+            attempts_used=1,tool_calls_used=calls_used,failures_used=int(reject),new_atoms_added=added,
             summary="rejected trial" if reject else "retained unvalidated reconstruction iteration")
 
     def commit_stage(self, request, chosen, active_lock_ids):
@@ -603,6 +1193,11 @@ class RefinementCycleExecutor:
         self.state.result = result;self.state.model_path = result.model_path
         self.current_sha = sha256_file(result.model_path)
         self.state.adaptive_state=deepcopy(next_policy_state)
+        if self.policy.growth_engine == "ledger_v1":
+            prev_best = self.state.adaptive_state.get("best_r1")
+            updated_best = float(result.r1) if prev_best is None else min(float(prev_best), float(result.r1))
+            self.state.adaptive_state["best_r1"] = updated_best
+            entry["best_r1_after_round"] = updated_best
         self.state.rounds_without_accepted_sites=quiet_rounds
         self.state.locked_sites=next_locked_sites
         self.state.stable_count = self.state.stable_count+1 if stable else 0
@@ -616,6 +1211,12 @@ class RefinementCycleExecutor:
         request.workspace.write_json(f"cycles/round-{self.state.attempts:03d}/policy-state.json",self.state.adaptive_state)
         if self.policy.iterations is not None and self.state.attempts >= self.policy.iterations:
             self.state.stop_code = "fixed_rounds_completed"
+        elif (
+            self.policy.growth_engine == "ledger_v1"
+            and isinstance(entry.get("hand_resolution"), dict)
+            and entry["hand_resolution"].get("should_stop_unresolved")
+        ):
+            self.state.stop_code = "hand_not_resolved"
         elif self.policy.iterations is None and self.state.stable_count >= self.policy.stable_transitions:
             self.state.stop_code = ("movable_sites_r1_and_growth_stable"
                 if self.policy.stopping_policy == "movable_and_growth" else "important_coordinates_and_r1_stable")
