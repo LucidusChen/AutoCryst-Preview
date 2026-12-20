@@ -25,6 +25,7 @@
 
 # --------------------------------------------------------------------------------------
 # Local Python / Node environments and personal configuration.
+# Note: crystalx_ui/dist/ IS tracked so end users need zero Node.js to run the workbench.
 # --------------------------------------------------------------------------------------
 .venv/
 venv/
@@ -32,7 +33,6 @@ venv/
 /.env.*
 /config.local.json
 crystalx_ui/node_modules/
-crystalx_ui/dist/
 *.tsbuildinfo
 
 # --------------------------------------------------------------------------------------
@@ -43,7 +43,11 @@ __pycache__/
 *.egg-info/
 .eggs/
 build/
-dist/
+/dist/
+crystalx_core/dist/
+crystalx_api/dist/
+crystalx_engine_apple_silicon/dist/
+crystalx_native_tools/dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

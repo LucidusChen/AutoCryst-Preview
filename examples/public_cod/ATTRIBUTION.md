@@ -12,4 +12,4 @@ from public-domain entries in the **Crystallography Open Database (COD)**
 
 These files contain **no atomic coordinates** (no reference answers) and are provided solely to
 allow out-of-the-box testing of initial phasing, iterative skeleton reconstruction, finishing,
-and 3D electron-density visualization in the CrystalX Workbench.
+and 3D electron-density visualization in the AutoCryst Workbench.

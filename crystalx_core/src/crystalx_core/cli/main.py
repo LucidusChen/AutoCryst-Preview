@@ -558,6 +558,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         download_verified_file,
         inspect_environment,
         install_crystalx_upstream_source,
+        resolve_weight_url,
     )
     from crystalx_core.app.graphai_phasing import GRAPHAI_MODELS, default_graphai_cache_dir
 
@@ -602,9 +603,10 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         if args.all or args.weights:
             for kind, spec in CRYSTALX_WEIGHT_SPECS.items():
                 dest = default_weights_cache_dir() / spec.filename
+                url = resolve_weight_url(spec)
                 if not args.json:
                     print(f"Downloading {spec.filename} -> {dest} ...")
-                installed = download_verified_file(spec.url, dest, expected_sha256=spec.sha256)
+                installed = download_verified_file(url, dest, expected_sha256=spec.sha256)
                 actions.append({"asset": f"crystalx:{kind}", "status": "installed", "path": str(installed)})
     except Exception as exc:
         print(f"error: setup failed: {exc}", file=sys.stderr)

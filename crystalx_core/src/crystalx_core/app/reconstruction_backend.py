@@ -183,7 +183,9 @@ class ReconstructionBackendService:
                 check = candidate_check_for()
             except ImportError:
                 check = None
-            value = RealToolchain.for_config(RunConfig(toolbox_dir=self.repository/"toolbox",
+            env_tb = os.environ.get("CRYSTALX_TOOLBOX", "").strip()
+            tb_dir = Path(env_tb).expanduser() if env_tb else (self.repository / "toolbox")
+            value = RealToolchain.for_config(RunConfig(toolbox_dir=tb_dir,
                 strict_native=request.strict_native,tool_paths=request.tool_paths),candidate_check=check)
         if value.mode != request.mode:
             raise ReconstructionBlocked("toolchain_mode_differs_from_request")

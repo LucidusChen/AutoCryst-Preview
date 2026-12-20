@@ -74,6 +74,14 @@ CRYSTALX_WEIGHT_SPECS: dict[str, AssetSpec] = {
     ),
 }
 
+
+def resolve_weight_url(spec: AssetSpec) -> str:
+    """Return the download URL for ``spec``, honoring ``$HF_ENDPOINT`` for Hugging Face mirrors."""
+    endpoint = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
+    if endpoint and spec.url.startswith("https://huggingface.co/"):
+        return endpoint + spec.url[len("https://huggingface.co") :]
+    return spec.url
+
 _REQUIRED_INFERENCE_MARKER = Path("crystalx_infer/models/torchmd_et.py")
 
 
@@ -282,8 +290,12 @@ def inspect_environment(
     from crystalx_core.tools.resolver import ResolverConfig, ToolResolver
 
     tb = toolbox
-    if tb is None and repository is not None and (Path(repository) / "toolbox").is_dir():
-        tb = Path(repository) / "toolbox"
+    if tb is None:
+        env_tb = os.environ.get("CRYSTALX_TOOLBOX", "").strip()
+        if env_tb:
+            tb = Path(env_tb).expanduser()
+        elif repository is not None and (Path(repository) / "toolbox").is_dir():
+            tb = Path(repository) / "toolbox"
     report = ToolResolver(ResolverConfig(toolbox_dir=tb)).resolve_all()
 
     graphai_dir = default_graphai_cache_dir()

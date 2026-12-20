@@ -38,7 +38,8 @@ def safe_stem(name: str, *, fallback: str = "case", max_length: int = 32) -> str
     Only ``[A-Za-z0-9_-]`` survive; everything else becomes ``_``. The stem never comes from the
     user verbatim, so a file name cannot steer where a program writes.
     """
-    stem = Path(name).stem if name else ""
+    base = Path(name).name if name else ""
+    stem = base.rsplit(".", 1)[0] if "." in base else base
     stem = _STEM_OK.sub("_", stem).strip("_-")[:max_length].strip("_-")
     if not stem or not stem[0].isalnum():
         return fallback

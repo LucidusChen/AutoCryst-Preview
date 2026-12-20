@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gemmi
 import pytest
 
 from crystalx_core.io.shelx_res import read_res
@@ -92,6 +91,7 @@ def test_heavy_atom_scattering_share_diagnostic():
 
 
 def test_ledger_symmetry_periodic_cross_round_matching_and_trend(tmp_path):
+    gemmi = pytest.importorskip("gemmi")
     # P21/c cell with inversion + screw axis: peak at (0.20, 0.30, 0.40) is symmetry-equivalent
     # to (-0.20 + 1, 0.5 + 0.30, 0.5 - 0.40) = (0.80, 0.80, 0.10).
     res0 = _write_res(
@@ -152,6 +152,7 @@ def test_ledger_symmetry_periodic_cross_round_matching_and_trend(tmp_path):
 
 
 def test_ledger_demotion_cooldown_reentry_and_explained_by_atom(tmp_path):
+    gemmi = pytest.importorskip("gemmi")
     res = _write_res(
         tmp_path / "p1.res",
         "TITL ledger transitions\n"

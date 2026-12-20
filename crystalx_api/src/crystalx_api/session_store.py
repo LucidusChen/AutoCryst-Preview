@@ -162,11 +162,18 @@ class WorkbenchStore:
                 return c
         return None
 
-    def capabilities(self) -> dict[str, Any]:
+    def _toolbox_dir(self) -> Path | None:
+        env_tb = os.environ.get("CRYSTALX_TOOLBOX", "").strip()
+        if env_tb:
+            p = Path(env_tb).expanduser()
+            if p.is_dir():
+                return p
         toolbox = self.repository / "toolbox"
-        resolver = ToolResolver(
-            ResolverConfig(toolbox_dir=toolbox if toolbox.is_dir() else None)
-        )
+        return toolbox if toolbox.is_dir() else None
+
+    def capabilities(self) -> dict[str, Any]:
+        toolbox = self._toolbox_dir()
+        resolver = ToolResolver(ResolverConfig(toolbox_dir=toolbox))
         report = resolver.resolve_all()
         usable = sorted(k.value for k in report.usable_kinds)
 
@@ -900,9 +907,8 @@ class WorkbenchStore:
         return {"run_id": run_id, "revision_id": rev["summary"]["id"], **grid}
 
     def _shelxl_toolchain(self) -> RealToolchain:
-        toolbox = self.repository / "toolbox"
         return RealToolchain(
-            toolbox_dir=toolbox if toolbox.is_dir() else None,
+            toolbox_dir=self._toolbox_dir(),
             allow_translation=True,
         )
 

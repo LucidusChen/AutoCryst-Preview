@@ -1,8 +1,45 @@
 # AutoCryst (preview) — Scientific Crystallography Workbench
 
-An open, modular single-crystal X-ray diffraction (SC-XRD) structure solution, iterative skeleton reconstruction, publication finishing, and interactive 3D WebGL workbench built around a zero-dependency platform-neutral Python core, interoperating with [CrystalX](https://doi.org/10.1021/jacs.5c21832), MIT [GraPhAI-v1](https://github.com/Project-Lonsdale/GraPhAI-v1), SHELX, and PLATON.
+An out-of-the-box, modular single-crystal X-ray diffraction (SC-XRD) structure solution, neural phasing, iterative skeleton reconstruction, publication finishing, and interactive 3D WebGL workbench built around a zero-dependency platform-neutral Python core, interoperating with [CrystalX](https://doi.org/10.1021/jacs.5c21832), MIT [GraPhAI-v1](https://github.com/Project-Lonsdale/GraPhAI-v1), SHELX, and PLATON.
 
 > **Scientific Honesty Notice:** Automated solutions and refinements produced by this pipeline are explicitly sealed as `scientifically_validated: false`. Reference CIFs are **never** accepted as solve inputs. Every structure intended for publication must be inspected by a crystallographer and verified with checkCIF / PLATON.
+
+---
+
+## Out-of-the-Box Quickstart / 一键开箱运行
+
+**Zero Node.js required.** This repository ships with a locked Python environment (`uv.lock` + `.python-version`), pre-built static 3D WebGL frontend (`crystalx_ui/dist/`), 3 public CC0 COD benchmark cases (`examples/public_cod/`), and one-command auto-bootstrap launchers.
+
+### macOS & Linux (1 command)
+
+```bash
+git clone https://github.com/LucidusChen/AutoCryst-Preview.git
+cd AutoCryst-Preview
+sh start.sh
+```
+
+On **macOS**, you can also simply **double-click `AutoCryst.command`** in Finder — it automatically provisions the isolated Python 3.12 virtual environment (`.venv/`) with all pinned packages (`torch`, `gemmi`, `scipy`, `numpy`, `fastapi`, `uvicorn`, plus all 4 AutoCryst packages), downloads the SHA-256 verified neural weights into `~/.cache/crystalx/`, starts the Workbench at `http://127.0.0.1:8765/`, and opens your browser.
+
+> **中国大陆用户加速提示（可选）：** 如果下载 Hugging Face 权重较慢，可指定镜像：
+> ```bash
+> HF_ENDPOINT=https://hf-mirror.com sh start.sh
+> ```
+> 若仅先创建环境而不启动服务，运行 `sh scripts/bootstrap.sh`。
+
+### Connecting Your Local SHELX / PLATON Binaries (Optional, Never Bundled)
+
+Licensed third-party binaries (`shelxl`, `shelxt`, `shelxs`, `shelxd`, `platon`) are never bundled. AutoCryst discovers your own local installations automatically in this order:
+1. `./toolbox/` inside the repository (just drop or symlink your binaries there)
+2. `$CRYSTALX_TOOLBOX` environment variable (e.g., `CRYSTALX_TOOLBOX=/path/to/toolbox sh start.sh`)
+3. System `PATH` (including `/usr/local/bin` and `/opt/homebrew/bin`)
+4. Installed **Olex2** application directories (`/Applications/Olex2.app/...`)
+
+Check what was detected at any time:
+
+```bash
+.venv/bin/crystalx setup
+.venv/bin/crystalx doctor
+```
 
 ---
 
@@ -20,8 +57,10 @@ crystalx_core/                  # Zero mandatory dependencies (pure stdlib; opti
 crystalx_engine_apple_silicon/  # Clean-room native PyTorch CPU/MPS adapter (zero torch_geometric)
 crystalx_native_tools/          # Static Mach-O/ELF inspection & Apple Silicon strict-native policy
 crystalx_api/                   # FastAPI backend: ORTEP ellipsoids, gemmi 3D FFT maps, SSE runs
-crystalx_ui/                    # React 19 + TypeScript + Three.js 60 FPS WebGL crystallographic GUI
+crystalx_ui/                    # React 19 + TypeScript + Three.js 60 FPS WebGL UI (+ prebuilt dist/)
 examples/public_cod/            # 3 public-domain (CC0) COD benchmark cases (1565985, 1560235, 1565987)
+start.sh / AutoCryst.command    # One-command self-bootstrapping environment & Workbench launchers
+uv.lock / pyproject.toml        # Deterministic cross-platform Python 3.12 dependency lockfile
 ```
 
 ---
@@ -46,82 +85,29 @@ examples/public_cod/            # 3 public-domain (CC0) COD benchmark cases (156
 
 ---
 
-## Quickstart
-
-### Prerequisites
-- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (recommended)
-- **Node.js 20+** (only needed to build the `crystalx_ui` static bundle)
-- **Local crystallographic binaries** (your own legally installed `shelxl`, and optionally `shelxt`, `shelxs`, `shelxd`, `platon` on `PATH` or placed in `./toolbox/`)
-
-### 1. Install Python Workspace & Build Frontend
+## CLI & Development Commands
 
 ```bash
-# Install all workspace packages (core, apple-silicon adapter, native tools, API) + scientific extras
-uv sync --all-packages --extra geo --extra ml --extra dev
+# Bootstrap isolated .venv + verified weights without starting the server
+sh scripts/bootstrap.sh
 
-# Build the React + Three.js frontend static bundle
-npm --prefix crystalx_ui ci
-npm --prefix crystalx_ui run build
-```
+# Inspect environment & download optional extra checkpoints
+.venv/bin/crystalx setup
+.venv/bin/crystalx setup --graphai 10-v1 20-v1-A 20-v1-B
+.venv/bin/crystalx setup --weights --crystalx-upstream
+.venv/bin/crystalx setup --link-local /path/to/inference_repo
 
-### 2. Inspect Environment & Fetch SHA-256 Verified Model Weights
+# Offline synthetic smoke test (requires zero external SHELX binaries)
+.venv/bin/crystalx solve --demo
 
-No model weights or upstream CrystalX source files are bundled in git. Use `crystalx setup` to inspect your environment and fetch verified checkpoints into `~/.cache/crystalx/`:
-
-```bash
-# Inspect tools, GPU/MPS, packages, and cached weights (offline, zero network calls)
-uv run crystalx setup
-
-# Download MIT GraPhAI-v1 (10-v1.pt, ~40 MB, SHA-256 verified)
-uv run crystalx setup --graphai 10-v1
-
-# Optional: download upstream CrystalX heavy/hydro checkpoints + pinned inference_repo
-uv run crystalx setup --weights --crystalx-upstream
-# Or if you already have a local CrystalX inference_repo checkout:
-# uv run crystalx setup --link-local /path/to/inference_repo
-```
-
-You can also point to existing assets via environment variables:
-- `CRYSTALX_CACHE_DIR` (default: `~/.cache/crystalx`)
-- `CRYSTALX_INFERENCE_REPO` (path to upstream `inference_repo`)
-- `CRYSTALX_WEIGHTS_DIR` (directory containing `crystalx-heavy.pth` and `crystalx-hydro.pth`)
-
-### 3. Launch the Scientific Web Workbench
-
-```bash
-sh scripts/launch_workbench.sh --host 127.0.0.1 --port 8765
-```
-
-Open `http://127.0.0.1:8765/` in your browser and try any of the **3 bundled public COD demos** (`COD 1565985`, `COD 1560235`, `COD 1565987`) with one click, or upload your own `.ins` + `.hkl` dataset.
-
----
-
-## CLI Reference
-
-```bash
-uv run crystalx doctor                      # Detect local SHELX/PLATON binaries & host architecture
-uv run crystalx setup                       # Full readiness check (tools, MPS/CUDA, gemmi, weights)
-uv run crystalx diagnose --ins a.ins --hkl a.hkl
-uv run crystalx plan --ins a.ins --hkl a.hkl --metal Cu
-uv run crystalx solve --demo                # Offline synthetic smoke run (zero external binaries)
-uv run crystalx verify-run runs/r-...       # Verify sealed real-tool acceptance record
-```
-
----
-
-## Testing & Public Hygiene Verification
-
-```bash
-# 1. Core library tests (strict warning filter; works even with zero optional packages)
+# Run full test suites (after `uv sync --frozen`)
 uv run pytest crystalx_core/tests -q
-
-# 2. Apple Silicon adapter, native binary auditor, API & preflight tests
 uv run pytest crystalx_engine_apple_silicon/tests crystalx_native_tools/tests crystalx_api/tests tests/test_git_preflight.py -q
 
-# 3. Frontend TypeScript + production bundle check
-npm --prefix crystalx_ui run build
+# Rebuild frontend bundle after editing crystalx_ui/src/ (requires Node.js 20+)
+npm --prefix crystalx_ui ci && npm --prefix crystalx_ui run build
 
-# 4. Repository hygiene & zero-leak audit
+# Public hygiene & zero-leak audit
 python3 scripts/verify_public_hygiene.py
 ```
 
@@ -129,9 +115,9 @@ python3 scripts/verify_public_hygiene.py
 
 ## Citations & License
 
-This repository's original source code is released under the **MIT License** (see [`LICENSE`](LICENSE)). Please review [`NOTICE`](NOTICE) for full third-party attribution and licensing boundaries, and cite the underlying scientific methods when publishing structures solved with this workbench:
+Original source code in this repository is released under the **MIT License** (see [`LICENSE`](LICENSE)). Please review [`NOTICE`](NOTICE) for third-party attribution and licensing boundaries, and cite the underlying scientific methods:
 
-- **CrystalX:** *J. Am. Chem. Soc.*, DOI: [`10.1021/jacs.5c21832`](https://doi.org/10.1021/jacs.5c21832)
+- **CrystalX:** Zheng et al., *J. Am. Chem. Soc.* **2026**, DOI: [`10.1021/jacs.5c21832`](https://doi.org/10.1021/jacs.5c21832)
 - **GraPhAI-v1:** D. M. Melgalvis & T. Rekis (2026), *Project-Lonsdale/GraPhAI-v1* (MIT License); incorporating MLP-Mixer blocks from **PhAI** (Larsen et al., *Science* 2024)
 - **SHELX:** G. M. Sheldrick, *Acta Cryst.* **2015**, A71, 3–8 (SHELXT); *Acta Cryst.* **2015**, C71, 3–8 (SHELXL)
 - **PLATON:** A. L. Spek, *Acta Cryst.* **2020**, E76, 1–11

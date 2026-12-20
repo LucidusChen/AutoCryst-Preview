@@ -23,25 +23,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Install zero-dependency core + pytest
+      - name: Install zero-dependency core + pytest in isolated venv
         run: |
-          uv venv --python 3.12
-          uv pip install -e "./crystalx_core[dev]"
-      - name: Run crystalx-core test suite
-        run: uv run pytest crystalx_core/tests -q
+          uv venv --python 3.12 .venv-core
+          uv pip install --python .venv-core/bin/python -e "./crystalx_core[dev]"
+      - name: Run crystalx-core test suite with zero optional dependencies
+        run: .venv-core/bin/pytest crystalx_core/tests -q
 
   python-workspace:
-    name: Full Workspace (core + apple + native + api)
+    name: Full Locked Workspace (core + apple + native + api)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Sync workspace with scientific extras
-        run: uv sync --all-packages --extra geo --extra ml --extra dev
+      - name: Sync locked workspace from uv.lock
+        run: uv sync --frozen
+      - name: Verify CLI setup & offline synthetic demo
+        run: |
+          .venv/bin/crystalx setup --json > /dev/null
+          .venv/bin/crystalx solve --demo --quiet
       - name: Test crystalx_core
-        run: uv run pytest crystalx_core/tests -q
+        run: .venv/bin/pytest crystalx_core/tests -q
       - name: Test apple-silicon, native-tools, api, and git preflight
-        run: uv run pytest crystalx_engine_apple_silicon/tests crystalx_native_tools/tests crystalx_api/tests tests/test_git_preflight.py -q
+        run: .venv/bin/pytest crystalx_engine_apple_silicon/tests crystalx_native_tools/tests crystalx_api/tests tests/test_git_preflight.py -q
 
   frontend-ui:
     name: crystalx_ui (TypeScript + Vite)
@@ -53,7 +57,7 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: crystalx_ui/package-lock.json
-      - name: Install and build WebGL workbench UI
+      - name: Install and build WebGL workbench UI from source
         working-directory: crystalx_ui
         run: |
           npm ci

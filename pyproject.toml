@@ -1,7 +1,7 @@
 [project]
-name = "crystalx-workbench"
+name = "autocryst-workbench"
 version = "0.7.0"
-description = "Interactive scientific single-crystal XRD structure solution, neural phasing, iterative reconstruction, and checkCIF workbench."
+description = "Out-of-the-box scientific single-crystal XRD structure solution, neural phasing, iterative reconstruction, and checkCIF workbench."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
@@ -10,12 +10,16 @@ dependencies = [
     "crystalx-engine-apple-silicon",
     "crystalx-native-tools",
     "crystalx-api",
+    "gemmi>=0.7.0",
+    "scipy>=1.11.0",
+    "torch>=2.2.0",
 ]
 
-[project.optional-dependencies]
-geo = ["gemmi>=0.7.0", "scipy>=1.11.0"]
-ml = ["torch>=2.2.0"]
-dev = ["pytest>=8.0", "httpx>=0.27.0"]
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27.0",
+]
 
 [tool.uv]
 package = false
