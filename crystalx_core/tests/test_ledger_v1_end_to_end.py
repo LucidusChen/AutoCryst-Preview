@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("gemmi")
+pytest.importorskip("scipy")
+
 from crystalx_core.app.demo import DEMO_CELL, demo_atoms
 from crystalx_core.app.models import RunMode
 from crystalx_core.app.mock_toolchain import _mock_identity

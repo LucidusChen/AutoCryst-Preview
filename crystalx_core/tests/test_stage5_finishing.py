@@ -119,6 +119,9 @@ def test_finishing_policy_validation() -> None:
 def test_finishing_stage_recovers_from_bad_afix_connectivity_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pytest.importorskip("numpy")
+    pytest.importorskip("gemmi")
+    pytest.importorskip("scipy")
     from crystalx_core.app import hydrogen_stage
 
     base_res = tmp_path / "heavy.res"

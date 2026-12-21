@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip("gemmi")
+pytest.importorskip("scipy")
+
 from crystalx_core.app.reconstruction_demo import SyntheticInference, SyntheticPreparer
 from crystalx_core.app.reconstruction_runtime_inference import RuntimeAssignment
 from crystalx_core.domain.chemistry import ATOMIC_NUMBERS

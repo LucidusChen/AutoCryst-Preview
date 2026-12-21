@@ -53,8 +53,9 @@ class AssetSpec:
 
 
 CRYSTALX_UPSTREAM_REPO_URL = "https://github.com/InternScience/CrystalX"
+CRYSTALX_UPSTREAM_GITHUB_COMMIT = "7a4cf5bf3fb49c7c44ec8478e1c30e0532049ef4"
 CRYSTALX_UPSTREAM_ARCHIVE_URL = (
-    f"https://github.com/InternScience/CrystalX/archive/{OFFICIAL_HEAVY_REVISION}.tar.gz"
+    f"https://github.com/InternScience/CrystalX/archive/{CRYSTALX_UPSTREAM_GITHUB_COMMIT}.tar.gz"
 )
 
 CRYSTALX_WEIGHT_SPECS: dict[str, AssetSpec] = {

@@ -6,6 +6,9 @@ import math
 
 import pytest
 
+pytest.importorskip("gemmi")
+pytest.importorskip("scipy")
+
 from crystalx_core.io.shelx_res import read_res
 from crystalx_core.refinement.cycle import inference_input
 from crystalx_core.workflow.blocks.density_map import (

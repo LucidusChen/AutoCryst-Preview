@@ -55,6 +55,15 @@ def test_private_output_requires_ignored_untracked_subdirectory(repository, tmp_
         harness.private_directory(repository, repository / "runs/new")
 
 
+def test_private_output_allows_unpacked_non_git_archive(tmp_path):
+    archive = tmp_path / "unpacked_release"
+    archive.mkdir()
+    out = harness.private_directory(archive, archive / "runs/workbench")
+    assert out.is_dir()
+    with pytest.raises(harness.PlanError):
+        harness.private_directory(archive, archive / "public")
+
+
 def test_private_output_rejects_symlink_and_tracked_files(repository, tmp_path):
     (repository / "runs").mkdir()
     (repository / "runs/link").symlink_to(tmp_path, target_is_directory=True)

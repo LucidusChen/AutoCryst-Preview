@@ -82,19 +82,27 @@ def private_directory(repository: Path | str, directory: Path | str) -> Path:
             break
         if parent.is_symlink():
             raise PlanError("private output cannot use symlink directories")
-    probe = raw / ".private-output-probe"
-    result = subprocess.run(
-        ["git", "check-ignore", "--quiet", "--no-index", "--", str(probe)],
-        cwd=repo, capture_output=True, check=False,
+    in_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    if result.returncode != 0:
-        raise PlanError("private output is not covered by Git ignore rules")
-    tracked = subprocess.run(
-        ["git", "ls-files", "-z", "--", str(raw)], cwd=repo,
-        capture_output=True, check=False,
-    )
-    if tracked.returncode or tracked.stdout:
-        raise PlanError("private output has tracked files or Git tracking could not be checked")
+    if in_git.returncode == 0 and in_git.stdout.strip() == "true":
+        probe = raw / ".private-output-probe"
+        result = subprocess.run(
+            ["git", "check-ignore", "--quiet", "--no-index", "--", str(probe)],
+            cwd=repo, capture_output=True, check=False,
+        )
+        if result.returncode != 0:
+            raise PlanError("private output is not covered by Git ignore rules")
+        tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--", str(raw)], cwd=repo,
+            capture_output=True, check=False,
+        )
+        if tracked.returncode or tracked.stdout:
+            raise PlanError("private output has tracked files or Git tracking could not be checked")
     raw.mkdir(parents=True, exist_ok=True, mode=0o700)
     return raw.resolve(strict=True)
 

@@ -68,7 +68,7 @@ if [ "$SKIP_WEIGHTS" -eq 0 ] && [ "$OFFLINE" -eq 0 ]; then
     "$REPO/.venv/bin/crystalx" setup --graphai 10-v1 >/dev/null ||         echo "[AutoCryst] Warning: could not download GraPhAI 10-v1 right now (run '.venv/bin/crystalx setup --graphai 10-v1' later)."
 
     echo "[AutoCryst] Checking upstream CrystalX heavy/hydro assets (non-fatal if offline/firewalled)..."
-    if ! "$REPO/.venv/bin/crystalx" setup --weights --crystalx-upstream >/dev/null 2>&1; then
+    if ! "$REPO/.venv/bin/crystalx" setup --weights --crystalx-upstream >/dev/null; then
         echo "[AutoCryst] Note: upstream CrystalX checkpoints were not fetched automatically."
         echo "            Retry later with: .venv/bin/crystalx setup --weights --crystalx-upstream"
         echo "            Or via mirror:    HF_ENDPOINT=https://hf-mirror.com .venv/bin/crystalx setup --weights --crystalx-upstream"
