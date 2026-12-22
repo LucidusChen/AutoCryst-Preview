@@ -8,6 +8,9 @@ import math
 
 import pytest
 
+pytest.importorskip("gemmi")
+pytest.importorskip("scipy")
+
 from crystalx_core.app.reconstruction_demo import SyntheticInference, SyntheticPreparer
 from crystalx_core.app.reconstruction_runtime_inference import (
     RuntimeAssignment,
