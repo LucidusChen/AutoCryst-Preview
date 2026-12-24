@@ -40,6 +40,7 @@ interface Props {
   onLoadDemo: (demoId: string) => void;
   onPriorChange: (enantiopure: boolean | null, aminoHand: 'L' | 'D' | '') => void;
   onApplySubgroup: () => void;
+  onApplyComposition: (elements: string[], enantiopure: boolean | null, aminoHand: 'L' | 'D' | '') => void;
   onLaunchRun: (payload: CreateRunPayload) => void;
   onCancelRun: () => void;
   onSelectRun: (runId: string) => void;
@@ -48,6 +49,7 @@ interface Props {
   onRunFinishing: () => void;
   onRunPlaton: () => void;
   onJumpToAtoms: (labels: string[]) => void;
+  onFocusCart: (cart: [number, number, number]) => void;
 }
 
 export const LeftWorkflowPanel: React.FC<Props> = ({
@@ -64,6 +66,7 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
   onLoadDemo,
   onPriorChange,
   onApplySubgroup,
+  onApplyComposition,
   onLaunchRun,
   onCancelRun,
   onSelectRun,
@@ -72,29 +75,42 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
   onRunFinishing,
   onRunPlaton,
   onJumpToAtoms,
+  onFocusCart,
 }) => {
   const [insFile, setInsFile] = useState<File | null>(null);
   const [hklFile, setHklFile] = useState<File | null>(null);
   const [uploadLabel, setUploadLabel] = useState<string>('');
 
   // Solve config state
-  const [strategy, setStrategy] = useState<'graphai' | 'shelxt' | 'shelxs' | 'shelxd'>('graphai');
+  const [strategy, setStrategy] = useState<'graphai' | 'gwen' | 'shelxt' | 'shelxs' | 'shelxd'>('graphai');
   const [smallMethod, setSmallMethod] = useState<'direct' | 'patterson'>('patterson');
   const [findSites, setFindSites] = useState<number>(12);
+  const [gwenMaxShells, setGwenMaxShells] = useState<number>(12);
+  const [gwenNucleiFinder, setGwenNucleiFinder] = useState<'auto' | 'patterson_fft' | 'shelxs_patt' | 'shelxd'>('auto');
+  const [gwenPeaksPerShell, setGwenPeaksPerShell] = useState<number>(24);
   const [phasingTimeout, setPhasingTimeout] = useState<number>(900);
   const [growthEngine, setGrowthEngine] = useState<'ledger_v1' | 'legacy'>('ledger_v1');
-  const [maxRounds, setMaxRounds] = useState<number>(8);
+  const [maxRounds, setMaxRounds] = useState<number>(12);
   const [crossVal, setCrossVal] = useState<boolean>(false);
   const [finishing, setFinishing] = useState<boolean>(true);
   const [placeH, setPlaceH] = useState<boolean>(true);
   const [enantiopure, setEnantiopure] = useState<boolean>(false);
   const [aminoHand, setAminoHand] = useState<'L' | 'D' | ''>('');
+  const [sfacInput, setSfacInput] = useState<string>('');
 
   React.useEffect(() => {
-    if (project && !project.chirality.is_centrosymmetric && strategy === 'graphai') {
-      setStrategy('shelxt');
+    if (!project) return;
+    setSfacInput(project.sfac.join(' '));
+  }, [project?.project_id, project?.sfac.join(' ')]);
+
+  React.useEffect(() => {
+    if (!project) return;
+    if (!project.chirality.is_centrosymmetric && strategy === 'graphai') {
+      setStrategy(project.gwen_suitable ? 'gwen' : 'shelxt');
+    } else if (strategy === 'gwen' && !project.gwen_suitable) {
+      setStrategy(project.chirality.is_centrosymmetric ? 'graphai' : 'shelxt');
     }
-  }, [project?.project_id, project?.chirality.is_centrosymmetric]);
+  }, [project?.project_id, project?.chirality.is_centrosymmetric, project?.gwen_suitable]);
 
   const handleToggleEnantiopure = (checked: boolean) => {
     setEnantiopure(checked);
@@ -103,10 +119,25 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
     }
   };
 
+  const handleSubmitComposition = () => {
+    if (!project) return;
+    const tokens = sfacInput
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) return;
+    onApplyComposition(tokens, enantiopure ? true : null, aminoHand);
+  };
+
   const handleStartSolve = () => {
     if (!project) return;
-    const effectiveStrategy =
-      strategy === 'graphai' && !project.chirality.is_centrosymmetric ? 'shelxt' : strategy;
+    let effectiveStrategy = strategy;
+    if (effectiveStrategy === 'graphai' && !project.chirality.is_centrosymmetric) {
+      effectiveStrategy = project.gwen_suitable ? 'gwen' : 'shelxt';
+    }
+    if (effectiveStrategy === 'gwen' && !project.gwen_suitable) {
+      effectiveStrategy = project.chirality.is_centrosymmetric ? 'graphai' : 'shelxt';
+    }
     onLaunchRun({
       project_id: project.project_id,
       label: project.label.slice(0, 42),
@@ -117,6 +148,9 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
       graphai_model: '10-v1',
       graphai_cycles: 6,
       graphai_random_starts: 4,
+      gwen_max_shells: gwenMaxShells,
+      gwen_nuclei_finder: gwenNucleiFinder,
+      gwen_max_new_peaks_per_shell: gwenPeaksPerShell,
       growth_engine: growthEngine,
       max_rounds: maxRounds,
       cross_validate_growth: crossVal,
@@ -255,7 +289,51 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
                       LATT {project.latt ?? '?'} · {project.chirality.is_centrosymmetric ? 'Centro' : 'Non-centro'} (
                       {project.chirality.compatibility})
                     </code>
+                    <span>GWEN Heavy Share</span>
+                    <code>
+                      {project.gwen_suitable
+                        ? `${((project.gwen_heavy_share ?? 0) * 100).toFixed(1)}% (${(project.gwen_heavy_elements ?? []).join(', ')}) · Ready`
+                        : `${((project.gwen_heavy_share ?? 0) * 100).toFixed(1)}% · No Z≥15 in SFAC`}
+                    </code>
                   </div>
+
+                  {/* Declared Elements (SFAC Chemical Prior) — unlocks GWEN when vendor .ins omits metals */}
+                  <div className="field-label" style={{ marginTop: 8 }}>
+                    <span>Declared Elements (SFAC Prior)</span>
+                    <div className="row-inline" style={{ marginTop: 4 }}>
+                      <input
+                        type="text"
+                        className="input-sm"
+                        style={{ flex: 1 }}
+                        value={sfacInput}
+                        onChange={(e) => setSfacInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSubmitComposition();
+                          }
+                        }}
+                        placeholder="e.g. C H N O Ag S F"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy || !sfacInput.trim()}
+                        className="btn-secondary btn-xs"
+                        onClick={handleSubmitComposition}
+                      >
+                        Apply SFAC
+                      </button>
+                    </div>
+                  </div>
+
+                  {!project.gwen_suitable && (
+                    <div className="alert-strip alert-warn">
+                      <AlertTriangle size={13} />
+                      <span>
+                        GWEN is locked because the raw <code>.ins</code> SFAC contains no heavy element (Z≥15). Add expected metals/heavy elements above (e.g. <code>Ag S F</code> or <code>Zn I</code>) and click <b>Apply SFAC</b> to unlock GWEN.
+                      </span>
+                    </div>
+                  )}
 
                   {/* Chemical Prior & Sohncke Chirality Guard */}
                   <div className="prior-row">
@@ -317,6 +395,9 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
                       value={strategy}
                       onChange={(e) => setStrategy(e.target.value as typeof strategy)}
                     >
+                      <option value="gwen" disabled={!project.gwen_suitable}>
+                        GWEN · Heavy-Atom Nuclei Expansion (Sim/Read σA · Centro &amp; Non-Centro)
+                      </option>
                       <option value="graphai" disabled={!project.chirality.is_centrosymmetric || !capabilities?.graphai_10_v1_ready}>
                         GraPhAI-10-v1 Neural (MPS · Zero-SHELXT · Centro)
                       </option>
@@ -325,6 +406,46 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
                       <option value="shelxd">SHELXD (Dual-Space / Heavy-Atom PATS)</option>
                     </select>
                   </label>
+
+                  {strategy === 'gwen' && (
+                    <div className="row-inline">
+                      <label className="field-label">
+                        Nuclei Finder
+                        <select
+                          className="input-sm"
+                          value={gwenNucleiFinder}
+                          onChange={(e) => setGwenNucleiFinder(e.target.value as typeof gwenNucleiFinder)}
+                        >
+                          <option value="auto">Auto (Patterson FFT + SHELXS/D)</option>
+                          <option value="patterson_fft">Pure Patterson FFT (Zero-SHELXS)</option>
+                          <option value="shelxs_patt">SHELXS PATT Accelerator</option>
+                          <option value="shelxd">SHELXD Heavy-Atom Substructure</option>
+                        </select>
+                      </label>
+                      <label className="field-label">
+                        Shells
+                        <input
+                          type="number"
+                          min={1}
+                          max={20}
+                          className="input-xs"
+                          value={gwenMaxShells}
+                          onChange={(e) => setGwenMaxShells(Math.max(1, parseInt(e.target.value, 10) || 8))}
+                        />
+                      </label>
+                      <label className="field-label">
+                        Peaks/Sh
+                        <input
+                          type="number"
+                          min={2}
+                          max={60}
+                          className="input-xs"
+                          value={gwenPeaksPerShell}
+                          onChange={(e) => setGwenPeaksPerShell(Math.max(2, parseInt(e.target.value, 10) || 12))}
+                        />
+                      </label>
+                    </div>
+                  )}
 
                   {(strategy === 'shelxs' || strategy === 'shelxd') && (
                     <div className="row-inline">
@@ -475,7 +596,28 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
                         </code>
                       </>
                     )}
+                    {activeRun.gwen_summary && (
+                      <>
+                        <span>GWEN Expansion</span>
+                        <code>
+                          {activeRun.gwen_summary.nuclei_count} nuclei → {activeRun.gwen_summary.final_atom_count} sites
+                          {activeRun.gwen_summary.final_r1 != null
+                            ? ` (R1 ${(activeRun.gwen_summary.final_r1 * 100).toFixed(1)}%)`
+                            : ''}
+                        </code>
+                        <span>Nuclei Finder</span>
+                        <code>{activeRun.gwen_summary.nuclei_finder_used}</code>
+                      </>
+                    )}
                   </div>
+                  {activeRun.gwen_summary?.anchor_pseudo_symmetry?.has_extra_improper && (
+                    <div className="alert-strip alert-warn">
+                      <AlertTriangle size={13} />
+                      <span>
+                        Shell-0 heavy nuclei exhibit extra improper pseudo-symmetry in a non-centrosymmetric space group; inspect enantiomorph hand carefully.
+                      </span>
+                    </div>
+                  )}
                   {activeRun.stop_detail && (
                     <div className="alert-strip alert-danger">
                       <AlertTriangle size={13} />
@@ -483,6 +625,53 @@ export const LeftWorkflowPanel: React.FC<Props> = ({
                     </div>
                   )}
                 </div>
+
+                {/* Honest GWEN Unmodeled Residual Void / Solvent Clusters */}
+                {activeRun.gwen_void_report && (
+                  <div className="sub-card">
+                    <div className="sub-title">
+                      Unmodeled Void / Solvent Clouds ({activeRun.gwen_void_report.void_cluster_count} · ~
+                      {activeRun.gwen_void_report.total_estimated_void_electrons.toFixed(0)} e⁻)
+                    </div>
+                    <div className="mini-note">
+                      GWEN policy: disconnected residual density (&gt; 2.35 Å from skeleton) is NEVER forced into fabricated atoms. Click any cloud to focus the 3D Fo−Fc map.
+                    </div>
+                    {activeRun.gwen_void_report.clusters.length > 0 ? (
+                      <div className="q-table">
+                        {activeRun.gwen_void_report.clusters.map((vc) => (
+                          <div
+                            key={vc.cluster_id}
+                            className="q-row"
+                            onClick={() => onFocusCart(vc.centroid_cart)}
+                            title="Fly 3D camera to this unmodeled residual density cloud"
+                          >
+                            <div className="q-row-main">
+                              <strong>{vc.cluster_id}</strong>
+                              <code className="q-height">
+                                {vc.max_height_sigma.toFixed(1)}σ · ~{vc.estimated_electrons.toFixed(0)} e⁻
+                              </code>
+                              <span className="q-cat cat-void">
+                                {vc.n_peaks} peak{vc.n_peaks > 1 ? 's' : ''}
+                              </span>
+                            </div>
+                            <div className="q-row-sub">
+                              <span>
+                                {vc.nearest_skeleton_atom
+                                  ? `${vc.nearest_skeleton_distance_a?.toFixed(2) ?? '—'} Å from ${vc.nearest_skeleton_atom}`
+                                  : 'Isolated channel void'}
+                              </span>
+                              <span className="jump-tag">Focus 3D Fo−Fc</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="empty-mini">
+                        0 disconnected void clusters detected (&gt; 2.5σ) — clean residual channel map.
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Live Subprocess Output Console */}
                 {activeRun.live_log_tail && activeRun.live_log_tail.length > 0 && (

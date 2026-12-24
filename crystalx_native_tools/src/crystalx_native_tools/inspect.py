@@ -188,7 +188,17 @@ def resolve_dependency(
         candidates.append(expanded)
     for candidate in candidates:
         if exists(candidate):
-            library = read(candidate)
+            try:
+                library = read(candidate)
+            except OSError as exc:
+                return DependencyStatus(
+                    name,
+                    kind,
+                    "present",
+                    resolved=str(candidate),
+                    arch_ok=None,
+                    note=f"present (arch header unreadable: {exc})",
+                )
             arch_ok = None if library is None else library.slice_for(arch) is not None
             note = "" if arch_ok is not False else f"present but has no {arch} code"
             return DependencyStatus(name, kind, "present", resolved=str(candidate), arch_ok=arch_ok, note=note)

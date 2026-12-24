@@ -214,3 +214,147 @@ def test_fastapi_upload_chirality_precheck_and_subgroup_rewrite(tmp_path: Path) 
     assert sub_diag["latt"] == -1
     assert sub_diag["chirality"]["is_sohncke"] is True
     assert sub_diag["chirality"]["blocked_under_enantiopure"] is False
+    assert sub_diag["gwen_suitable"] is False
+
+    # Upload non-centrosymmetric heavy-metal crystal -> GWEN must be recommended even though GraPhAI is centro-only!
+    heavy_ins = """TITL acentric_cu_test
+CELL 0.71073 9.5 10.5 11.5 90.0 90.0 90.0
+ZERR 4 0.001 0.001 0.001 0.01 0.01 0.01
+LATT -1
+SYMM 0.5-X, -Y, 0.5+Z
+SYMM -X, 0.5+Y, 0.5-Z
+SYMM 0.5+X, 0.5-Y, -Z
+SFAC C H N O Cu
+UNIT 24 32 4 8 4
+HKLF 4
+END
+"""
+    r_h = client.post(
+        "/api/projects/upload",
+        data={"label": "Acentric Cu Test"},
+        files={
+            "ins_file": ("cu.ins", heavy_ins.encode("utf-8"), "text/plain"),
+            "hkl_file": ("cu.hkl", _make_sample_hkl().encode("utf-8"), "text/plain"),
+        },
+    )
+    assert r_h.status_code == 200
+    h_diag = r_h.json()
+    assert h_diag["chirality"]["is_centrosymmetric"] is False
+    assert h_diag["gwen_suitable"] is True
+    assert h_diag["gwen_heavy_elements"] == ["Cu"]
+    assert h_diag["gwen_heavy_share"] > 0.30
+    assert "gwen" in h_diag["recommended_strategies"]
+
+    # Verify CreateRunRequest schema accepts GWEN strategy and parameters cleanly
+    from crystalx_api.schemas import CreateRunRequest
+
+    req = CreateRunRequest(
+        project_id=h_diag["project_id"],
+        strategy="gwen",
+        gwen_max_shells=10,
+        gwen_nuclei_finder="patterson_fft",
+        gwen_max_new_peaks_per_shell=16,
+    )
+    assert req.strategy == "gwen"
+    assert req.gwen_max_shells == 10
+
+
+def test_discover_revisions_excludes_rejected_rounds(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    from crystalx_api.session_store import WorkbenchStore
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("runs/\n", encoding="utf-8")
+    store = WorkbenchStore(repository=tmp_path, workbench_root=tmp_path / "runs" / "wb")
+
+    run_root = tmp_path / "runs" / "wb" / "runs" / "run-demo"
+    res_body = (
+        "TITL demo\n"
+        "CELL 0.71073 10.0 10.0 10.0 90 90 90\n"
+        "ZERR 1 0.001 0.001 0.001 0.01 0.01 0.01\n"
+        "LATT -1\n"
+        "SFAC C N\n"
+        "UNIT 4 2\n"
+        "C1 1 0.1 0.1 0.1 11.0 0.04\n"
+        "HKLF 4\n"
+        "END\n"
+    )
+    # Round 1: accepted
+    rd1 = run_root / "cycles" / "round-001"
+    (rd1 / "refined").mkdir(parents=True)
+    (rd1 / "refined" / "model.res").write_text(res_body, encoding="utf-8")
+    (rd1 / "decision.json").write_text(
+        json.dumps({"decision": "RETAIN_UNVALIDATED_PENDING_CONTROLLER", "r1": 0.12}),
+        encoding="utf-8",
+    )
+    # Round 2: rejected rollback -> MUST NOT appear in revisions or become latest!
+    rd2 = run_root / "cycles" / "round-002"
+    (rd2 / "refined").mkdir(parents=True)
+    (rd2 / "refined" / "model.res").write_text(res_body, encoding="utf-8")
+    (rd2 / "decision.json").write_text(
+        json.dumps({"decision": "REJECT_REGRESSION", "r1": 0.35}),
+        encoding="utf-8",
+    )
+
+    revs = store._discover_revisions(run_root)
+    rev_ids = [r["summary"]["id"] for r in revs]
+    assert "round-001" in rev_ids
+    assert "round-002" not in rev_ids
+
+
+def test_apply_composition_unlocks_gwen_for_vendor_light_ins(tmp_path: Path) -> None:
+    import subprocess
+    from fastapi.testclient import TestClient
+    from crystalx_api.app import create_app
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("runs/\n", encoding="utf-8")
+    app = create_app(repository=tmp_path, workbench_root=tmp_path / "runs" / "wb")
+    client = TestClient(app)
+
+    vendor_ins = """TITL vendor_placeholder_test
+CELL 1.54184 15.0 20.0 18.0 90.0 102.0 90.0
+ZERR 4 0.001 0.001 0.001 0.0 0.003 0.0
+LATT 1
+SYMM -X, Y+0.5, -Z
+SFAC C H N O
+UNIT 200 240 20 20
+HKLF 4
+END
+"""
+    r_up = client.post(
+        "/api/projects/upload",
+        data={"label": "Vendor Placeholder"},
+        files={
+            "ins_file": ("vendor.ins", vendor_ins.encode("utf-8"), "text/plain"),
+            "hkl_file": ("vendor.hkl", _make_sample_hkl().encode("utf-8"), "text/plain"),
+        },
+    )
+    assert r_up.status_code == 200
+    diag0 = r_up.json()
+    assert diag0["gwen_suitable"] is False
+
+    # User declares heavy metal & counter-ion elements via Chemical Prior SFAC override
+    r_comp = client.post(
+        f"/api/projects/{diag0['project_id']}/apply-composition",
+        json={"declared_elements": ["C", "H", "N", "O", "Cu", "S", "F"], "enantiopure": True},
+    )
+    assert r_comp.status_code == 200, r_comp.text
+    diag1 = r_comp.json()
+    assert diag1["sfac"] == ["C", "H", "N", "O", "Cu", "S", "F"]
+    assert len(diag1["unit"]) == len(diag1["sfac"])
+    assert diag1["gwen_suitable"] is True
+    assert "Cu" in diag1["gwen_heavy_elements"]
+    assert "gwen" in diag1["recommended_strategies"]
+    assert diag1["chirality"]["blocked_under_enantiopure"] is True
+
+    # Invalid element symbol should return 400 cleanly
+    r_bad = client.post(
+        f"/api/projects/{diag0['project_id']}/apply-composition",
+        json={"declared_elements": ["Xx"]},
+    )
+    assert r_bad.status_code == 400
+
+
+

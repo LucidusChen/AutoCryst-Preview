@@ -356,7 +356,14 @@ class ToolResolver:
         if not arch_diagnostic.kind.is_usable:
             return None, arch_diagnostic
         if self.config.candidate_check is not None:
-            deeper = self.config.candidate_check(kind, path)
+            try:
+                deeper = self.config.candidate_check(kind, path)
+            except OSError as exc:
+                deeper = ToolDiagnostic(
+                    kind=ToolDiagnosticKind.UNSUPPORTED_PLATFORM,
+                    message=f"{path} dependency check blocked by OS permissions ({exc})",
+                    path=path,
+                )
             if deeper is not None and not deeper.kind.is_usable:
                 return None, deeper
 

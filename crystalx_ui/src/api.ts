@@ -70,6 +70,23 @@ export const api = {
     );
   },
 
+  async applyComposition(
+    projectId: string,
+    prior: {
+      declared_elements: string[];
+      enantiopure?: boolean | null;
+      amino_acid_hand?: string | null;
+    }
+  ): Promise<DataDiagnosis> {
+    return parseJson(
+      await fetch(`/api/projects/${encodeURIComponent(projectId)}/apply-composition`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(prior),
+      })
+    );
+  },
+
   async listRuns(): Promise<RunListItem[]> {
     const data = await parseJson<{ runs: RunListItem[] }>(await fetch('/api/runs'));
     return data.runs;

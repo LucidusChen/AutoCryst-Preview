@@ -338,12 +338,16 @@ def interpret_peaks(
         if key in protected or model.element_of(atom) == "H":
             continue
         u_val = displacement_value(model, atom)
+        neighbors = density.atom_bond_vectors.get(key, ())
         reasons: list[str] = []
+        # A bonded provisional C site with collapsed U <= 0 is typically an under-assigned heavier
+        # atom (N/O/P/S/Cl/Br/I/metal) waiting for Block 4 retyping, NOT noise. Only flag
+        # nonpositive_u for demotion when the site is isolated (0 bonds) or already non-C.
         if u_val is not None and u_val <= 0.0:
-            reasons.append("nonpositive_u")
+            if len(neighbors) == 0 or model.element_of(atom) != "C":
+                reasons.append("nonpositive_u")
         elif u_val is not None and u_val >= policy.demote_high_u_threshold:
             reasons.append("high_u")
-        neighbors = density.atom_bond_vectors.get(key, ())
         if len(neighbors) == 0:
             reasons.append("isolated_added_site")
         if reasons:
@@ -379,7 +383,8 @@ def interpret_peaks(
 
     # 2. Compute relative height reference strictly over eligible bond-shell candidates,
     # explicitly excluding metal ripples and on-atom residuals (never global max_peak_e_a3),
-    # and enforce the ledger_v1 heavy_atom_peak_floor.
+    # capping reference height at 6.0 e/A^3 so a single strong missing heavy peak does not
+    # lock out genuine 1.0-1.5 e/A^3 light-atom ligand peaks.
     eligible_categories = {"first_shell_candidate", "light_shell_candidate"}
     excluded_reference_categories = {"metal_ripple", "on_atom_residual"}
     strongest = max(
@@ -393,7 +398,7 @@ def interpret_peaks(
         ),
         default=0.0,
     )
-    non_floor_threshold = max(policy.minimum_peak_height, strongest * policy.relative_peak_height_fraction)
+    non_floor_threshold = max(policy.minimum_peak_height, min(strongest, 6.0) * policy.relative_peak_height_fraction)
     threshold = max(non_floor_threshold, policy.heavy_atom_peak_floor)
 
     # Track active neighbor vectors per parent (excluding demoted sites, updated as peaks are selected).

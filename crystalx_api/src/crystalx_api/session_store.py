@@ -94,6 +94,16 @@ PUBLIC_DEMO_CATALOG: tuple[dict[str, Any], ...] = (
         "recommended_strategy": "graphai",
         "description": "Public COD Zn complex showcasing BAD AFIX recovery, residual density inspection, and interactive disorder modeling.",
     },
+    {
+        "id": "cod-2022727",
+        "cod_id": "2022727",
+        "title": "COD 2022727 — Chiral Cu(II) Complex (P212121 · GWEN Showcase)",
+        "elements": ["C", "H", "Cu", "N", "O"],
+        "space_group": "P212121",
+        "supports_graphai": False,
+        "recommended_strategy": "gwen",
+        "description": "Public COD non-centrosymmetric Sohncke crystal (GraPhAI-v1 incompatible); solves end-to-end in ~9s via GWEN (2 Cu nuclei → 38 non-H + 24 H, R1 = 2.75%).",
+    },
 )
 
 
@@ -270,13 +280,27 @@ class WorkbenchStore:
             "candidate_twin_laws": list(sub.candidate_twin_laws) if sub is not None else [],
         }
 
+        from crystalx_core.app.gwen_phasing import assess_gwen_suitability
+
+        gwen_suit = assess_gwen_suitability(
+            header.sfac,
+            header.unit,
+            latt=header.latt,
+            symm=header.symm,
+            cell_volume_a3=(cell_dto["volume"] if cell_dto else None),
+        )
         recommended: list[str] = []
         warnings: list[str] = []
+        if gwen_suit["suitable"] and header.hklf_format == 4:
+            recommended.append("gwen")
         if sym.is_centrosymmetric and header.hklf_format == 4 and (default_graphai_cache_dir() / GRAPHAI_MODELS["10-v1"].filename).is_file():
             recommended.append("graphai")
         recommended.extend(["shelxt", "shelxs", "shelxd"])
         if not sym.is_centrosymmetric:
-            warnings.append("Non-centrosymmetric space group: GraPhAI-v1 is centrosymmetric-only; use SHELXT or SHELXS.")
+            if gwen_suit["suitable"] and header.hklf_format == 4:
+                warnings.append("Non-centrosymmetric space group: GraPhAI-v1 is centrosymmetric-only; GWEN (heavy-atom nuclei expansion), SHELXT, or SHELXS are supported.")
+            else:
+                warnings.append("Non-centrosymmetric space group: GraPhAI-v1 is centrosymmetric-only; use SHELXT or SHELXS.")
             if hkl_info.n_friedel_pairs == 0:
                 warnings.append("HKL appears merged (0 Friedel pairs): absolute-structure Flack/Hooft parameters will be unavailable.")
 
@@ -296,6 +320,10 @@ class WorkbenchStore:
             "n_friedel_pairs": hkl_info.n_friedel_pairs,
             "has_unmerged_friedel": hkl_info.n_friedel_pairs > 0,
             "chirality": chirality_dto,
+            "gwen_suitable": bool(gwen_suit["suitable"]),
+            "gwen_heavy_share": float(gwen_suit["heavy_share_all"]),
+            "gwen_heavy_elements": list(gwen_suit["heavy_elements"]),
+            "gwen_reason": str(gwen_suit["reason"]),
             "recommended_strategies": recommended,
             "warnings": warnings,
         }
@@ -411,6 +439,95 @@ class WorkbenchStore:
         rec.ins_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
         return self.diagnose_project(rec, ChemicalPriorRequest(enantiopure=True))
 
+    def apply_composition_to_project(
+        self, project_id: str, prior: ChemicalPriorRequest
+    ) -> dict[str, Any]:
+        """Rewrite a project's working .ins SFAC/UNIT from Chemical Prior declared elements."""
+        from crystalx_core.domain.chemistry import ATOMIC_NUMBERS
+        from crystalx_core.domain.symmetry import expand_space_group
+
+        rec = self.get_project(project_id)
+        header = read_ins_header(rec.ins_path)
+
+        # Normalize & validate declared elements (preserving user order, deduplicating)
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_el in prior.declared_elements:
+            for tok in re.split(r"[\s,;]+", str(raw_el).strip()):
+                if not tok:
+                    continue
+                sym = tok.strip().capitalize()
+                if sym not in ATOMIC_NUMBERS:
+                    raise ValueError(f"Unknown chemical element symbol: {tok!r}")
+                if sym not in seen:
+                    seen.add(sym)
+                    cleaned.append(sym)
+        if not cleaned:
+            raise ValueError("Provide at least one valid chemical element symbol (e.g. C H N O Ag)")
+
+        # Map existing SFAC -> UNIT counts so preserved elements keep their existing estimates
+        old_counts: dict[str, float] = {}
+        if len(header.sfac) == len(header.unit):
+            for el, cnt in zip(header.sfac, header.unit):
+                old_counts[el.strip().capitalize()] = float(cnt)
+
+        vol = 1500.0
+        if header.cell is not None:
+            _, _, vol, _ = cell_matrices(
+                header.cell.a,
+                header.cell.b,
+                header.cell.c,
+                header.cell.alpha,
+                header.cell.beta,
+                header.cell.gamma,
+            )
+        sg_order = max(
+            1,
+            len(expand_space_group(header.latt, list(header.symm), include_centring=True))
+            if header.latt is not None
+            else 1,
+        )
+
+        new_units: list[int] = []
+        for sym in cleaned:
+            if sym in old_counts and old_counts[sym] > 0:
+                new_units.append(max(1, int(round(old_counts[sym]))))
+                continue
+            z = ATOMIC_NUMBERS[sym]
+            if z >= 20:
+                # Heavy metal / heavy scatterer (e.g. Ag, Zn, I, Au): conservative volume-based Z*N estimate
+                est = max(sg_order, int(round(vol / 1800.0)))
+            elif z >= 15:
+                # Medium-heavy non-metal (P, S, Cl): counter-ion / ligand hetero-atom estimate
+                est = max(sg_order * 2, int(round(vol / 900.0)))
+            elif sym == "H":
+                est = max(sg_order * 8, int(round(vol / 45.0)))
+            else:
+                # Light organic / halogen (C, N, O, F, B)
+                est = max(sg_order * 4, int(round(vol / 180.0)))
+            new_units.append(max(1, est))
+
+        raw = rec.ins_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        out_lines: list[str] = []
+        sfac_written = False
+        for ln in raw:
+            tok = ln.strip().split()[0].upper() if ln.strip() else ""
+            if tok == "SFAC":
+                if not sfac_written:
+                    out_lines.append("SFAC " + " ".join(cleaned))
+                    out_lines.append("UNIT " + " ".join(str(u) for u in new_units))
+                    sfac_written = True
+                continue
+            if tok == "UNIT":
+                continue
+            out_lines.append(ln)
+        if not sfac_written:
+            insert_idx = min(len(out_lines), 4)
+            out_lines.insert(insert_idx, "SFAC " + " ".join(cleaned))
+            out_lines.insert(insert_idx + 1, "UNIT " + " ".join(str(u) for u in new_units))
+        rec.ins_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        return self.diagnose_project(rec, prior)
+
     def start_run(self, req_dto: CreateRunRequest) -> dict[str, Any]:
         project = self.get_project(req_dto.project_id)
         if req_dto.strategy == "graphai":
@@ -420,6 +537,14 @@ class WorkbenchStore:
                 graphai_cycles=req_dto.graphai_cycles,
                 graphai_random_starts=req_dto.graphai_random_starts,
                 graphai_device="auto",
+                timeout_s=req_dto.phasing_timeout_s,
+            )
+        elif req_dto.strategy == "gwen":
+            route = InitialRouteConfig(
+                strategy=InitialStrategy.GWEN,
+                gwen_max_shells=req_dto.gwen_max_shells,
+                gwen_nuclei_finder=req_dto.gwen_nuclei_finder,
+                gwen_max_new_peaks_per_shell=req_dto.gwen_max_new_peaks_per_shell,
                 timeout_s=req_dto.phasing_timeout_s,
             )
         elif req_dto.strategy == "shelxt":
@@ -497,6 +622,8 @@ class WorkbenchStore:
             "initial/*.stderr.log",
             "initial/*.lxt",
             "initial/*.lst",
+            "initial/gwen/**/trial.lst",
+            "initial/gwen/**/*.lst",
             "cycles/**/trial.lst",
             "cycles/**/*.stdout.log",
             "finishing-stage/**/trial.lst",
@@ -528,7 +655,14 @@ class WorkbenchStore:
             rnd = int(st.get("round") or 0)
             stage_label = f"Stage 3/4 · CrystalX + SHELXL Shell Expansion (Round {rnd})" if rnd > 0 else "Stage 2/4 · Baseline SHELXL Refinement"
         elif (run_root / "initial").is_dir():
-            if strat == "SMALL_MOLECULE":
+            if strat == "GWEN":
+                gwen_shells = sorted((run_root / "initial/gwen").glob("shell-*")) if (run_root / "initial/gwen").is_dir() else []
+                if gwen_shells:
+                    latest_sh = gwen_shells[-1].name.replace("-", " ").title()
+                    stage_label = f"Stage 1/4 · GWEN Heavy-Atom Expansion ({latest_sh})"
+                else:
+                    stage_label = "Stage 1/4 · GWEN Patterson Heavy-Atom Localization"
+            elif strat == "SMALL_MOLECULE":
                 solver = str((req.get("route") or {}).get("small_solver") or "shelxs").upper()
                 method = str((req.get("route") or {}).get("small_method") or "direct")
                 stage_label = f"Stage 1/4 · Initial Phasing ({solver} {method})"
@@ -579,6 +713,10 @@ class WorkbenchStore:
         init = json.loads((run_root / "initial-result.json").read_text(encoding="utf-8")) if (run_root / "initial-result.json").is_file() else {}
         fin = json.loads((run_root / "finishing-stage/result.json").read_text(encoding="utf-8")) if (run_root / "finishing-stage/result.json").is_file() else {}
         baseline = json.loads((run_root / "cycles/baseline/result.json").read_text(encoding="utf-8")) if (run_root / "cycles/baseline/result.json").is_file() else {}
+        gwen_sum_p = run_root / "initial/gwen/gwen-summary.json"
+        gwen_void_p = run_root / "initial/gwen/gwen-void-report.json"
+        gwen_summary = json.loads(gwen_sum_p.read_text(encoding="utf-8")) if gwen_sum_p.is_file() else None
+        gwen_void_report = json.loads(gwen_void_p.read_text(encoding="utf-8")) if gwen_void_p.is_file() else None
         events: list[dict[str, Any]] = []
         ev_file = run_root / "events.ndjson"
         if ev_file.is_file():
@@ -608,6 +746,8 @@ class WorkbenchStore:
             "baseline": baseline or None,
             "history": st.get("history") or [],
             "initial_evidence": (init.get("evidence") or None),
+            "gwen_summary": gwen_summary,
+            "gwen_void_report": gwen_void_report,
             "finishing": fin or None,
             "revisions": [r["summary"] for r in revisions],
             "events": events,
@@ -662,6 +802,38 @@ class WorkbenchStore:
                 }
             )
 
+        # Live GWEN shell revisions (Shell 0 heavy nuclei -> Shell 1..K bonded expansion)
+        gwen_dir = run_root / "initial/gwen"
+        if gwen_dir.is_dir():
+            for sh_dir in sorted(gwen_dir.glob("shell-*")):
+                if not sh_dir.is_dir():
+                    continue
+                cand_res = None
+                for rel in (
+                    "shelxl_pruned/model.res",
+                    "shelxl_pruned/pruned.res",
+                    "shelxl_anis/model.res",
+                    "shelxl_anis/model_anis.res",
+                    "shelxl_locked_iso/model.res",
+                    "shelxl/model.res",
+                    "shelxl/trial.res",
+                ):
+                    p = sh_dir / rel
+                    if p.is_file():
+                        cand_res = p
+                        break
+                if cand_res is not None:
+                    pretty = "GWEN · Shell 0 (Nuclei)" if sh_dir.name.startswith("shell-00") else f"GWEN · {sh_dir.name.replace('-', ' ').title()}"
+                    _add(
+                        f"gwen-{sh_dir.name}",
+                        pretty,
+                        "initial",
+                        cand_res,
+                        cand_res.with_suffix(".fcf"),
+                        cand_res.with_suffix(".cif"),
+                        cand_res.with_suffix(".lst"),
+                    )
+
         seed_res = run_root / "seed.res"
         if seed_res.is_file():
             _add("initial", "Initial Phasing", "initial", seed_res)
@@ -680,13 +852,28 @@ class WorkbenchStore:
                 base_meta,
             )
 
-        # Cycle round models
+        # Cycle round models (annotate rejected/rolled-back rounds so the Workbench
+        # never silently displays a rejected R1-regression trial as the latest model).
         for cand_dir in sorted((run_root / "cycles").glob("round-*")):
             if not cand_dir.is_dir():
                 continue
+            dec_path = cand_dir / "decision.json"
+            dec_meta = {}
+            is_rejected = False
+            if dec_path.is_file():
+                try:
+                    dec_meta = json.loads(dec_path.read_text())
+                    dec_label = str(dec_meta.get("decision") or "").upper()
+                    is_rejected = dec_label.startswith("REJECT")
+                except Exception:
+                    dec_meta = {}
             for res_p in sorted(cand_dir.rglob("model.res")):
                 rid = f"{cand_dir.name}"
                 if any(r["summary"]["id"] == rid for r in revs):
+                    continue
+                if is_rejected:
+                    # Do not expose rejected rollback trials as active timeline models
+                    # that override the best accepted round.
                     continue
                 _add(
                     rid,
@@ -696,6 +883,7 @@ class WorkbenchStore:
                     res_p.parent / "trial.fcf",
                     res_p.parent / "trial.cif",
                     res_p.parent / "trial.lst",
+                    dec_meta,
                 )
 
         # Finishing stage steps

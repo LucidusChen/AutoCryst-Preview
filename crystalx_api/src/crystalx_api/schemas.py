@@ -56,6 +56,10 @@ class DataDiagnosisDTO(BaseModel):
     n_friedel_pairs: int = 0
     has_unmerged_friedel: bool = False
     chirality: ChiralityPrecheckDTO
+    gwen_suitable: bool = False
+    gwen_heavy_share: float = 0.0
+    gwen_heavy_elements: list[str] = Field(default_factory=list)
+    gwen_reason: str = ""
     recommended_strategies: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -71,13 +75,16 @@ class ChemicalPriorRequest(BaseModel):
 class CreateRunRequest(BaseModel):
     project_id: str
     label: str = "workbench-run"
-    strategy: Literal["graphai", "shelxt", "shelxs", "shelxd"] = "graphai"
+    strategy: Literal["graphai", "gwen", "shelxt", "shelxs", "shelxd"] = "graphai"
     small_method: Literal["direct", "patterson"] = "direct"
     find_sites: int = Field(default=16, ge=1, le=200)
     phasing_timeout_s: float = Field(default=900.0, ge=30.0, le=3600.0)
     graphai_model: Literal["10-v1", "20-v1-A", "20-v1-B"] = "10-v1"
     graphai_cycles: int = Field(default=6, ge=1, le=20)
     graphai_random_starts: int = Field(default=4, ge=0, le=16)
+    gwen_max_shells: int = Field(default=12, ge=1, le=24)
+    gwen_nuclei_finder: Literal["auto", "patterson_fft", "shelxs_patt", "shelxd"] = "auto"
+    gwen_max_new_peaks_per_shell: int = Field(default=24, ge=1, le=120)
     growth_engine: Literal["ledger_v1", "legacy"] = "ledger_v1"
     max_rounds: int = Field(default=10, ge=1, le=25)
     cross_validate_growth: bool = False

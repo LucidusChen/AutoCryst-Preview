@@ -71,6 +71,7 @@ def create_app(
             "http://127.0.0.1:8765",
             "http://localhost:8765",
         ],
+        allow_origin_regex=r"^http://(127\.0\.0\.1|localhost)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -136,6 +137,15 @@ def create_app(
     def apply_subgroup(project_id: str):
         try:
             return store.apply_subgroup_to_project(project_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/apply-composition", response_model=DataDiagnosisDTO)
+    def apply_composition(project_id: str, prior: ChemicalPriorRequest):
+        try:
+            return store.apply_composition_to_project(project_id, prior)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:

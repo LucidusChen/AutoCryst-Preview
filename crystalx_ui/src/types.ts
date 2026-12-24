@@ -60,6 +60,10 @@ export interface DataDiagnosis {
   n_friedel_pairs: number;
   has_unmerged_friedel: boolean;
   chirality: ChiralityPrecheck;
+  gwen_suitable?: boolean;
+  gwen_heavy_share?: number;
+  gwen_heavy_elements?: string[];
+  gwen_reason?: string;
   recommended_strategies: string[];
   warnings: string[];
 }
@@ -217,6 +221,70 @@ export interface RunListItem {
   ready_for_checkcif: boolean | null;
 }
 
+export interface GWENShellRecord {
+  shell: number;
+  role: string;
+  d_min_a: number | null;
+  atoms_before: number;
+  proposed_new: number;
+  pruned_high_u: number;
+  atoms_after: number;
+  r1: number | null;
+  wr2: number | null;
+  r_work_calc: number | null;
+  r_free_calc: number | null;
+  mean_fom: number | null;
+  mean_sigma_a: number | null;
+  accepted: boolean;
+  reason: string;
+}
+
+export interface GWENVoidCluster {
+  cluster_id: string;
+  centroid_frac: [number, number, number];
+  centroid_cart: [number, number, number];
+  n_peaks: number;
+  max_height_sigma: number;
+  max_height_e_a3: number;
+  bounding_radius_a: number;
+  nearest_skeleton_atom: string | null;
+  nearest_skeleton_distance_a: number | null;
+  estimated_electrons: number;
+  classification: string;
+  recommended_action: string;
+}
+
+export interface GWENVoidReport {
+  schema: string;
+  disconnected_peak_count: number;
+  void_cluster_count: number;
+  total_estimated_void_electrons: number;
+  policy: string;
+  clusters: GWENVoidCluster[];
+  scientifically_validated: boolean;
+}
+
+export interface GWENSummary {
+  schema: string;
+  nuclei_finder_used: string;
+  heavy_atom_share: number;
+  heavy_elements: string[];
+  nuclei_count: number;
+  final_atom_count: number;
+  trailing_q_peak_count: number;
+  final_r1: number | null;
+  final_r_free_calc: number | null;
+  shells: GWENShellRecord[];
+  void_clusters: GWENVoidCluster[];
+  total_estimated_void_electrons: number;
+  anchor_pseudo_symmetry?: {
+    has_extra_improper?: boolean;
+    space_group_is_centrosymmetric?: boolean;
+    polar_axes?: string[];
+  } | null;
+  scientifically_validated: boolean;
+}
+
 export interface RunSnapshot {
   run_id: string;
   label: string;
@@ -249,6 +317,8 @@ export interface RunSnapshot {
     demoted_sites?: number;
   }>;
   initial_evidence: Record<string, unknown> | null;
+  gwen_summary?: GWENSummary | null;
+  gwen_void_report?: GWENVoidReport | null;
   finishing: {
     r1?: number;
     wr2?: number;
@@ -299,13 +369,16 @@ export interface PlatonResult {
 export interface CreateRunPayload {
   project_id: string;
   label: string;
-  strategy: 'graphai' | 'shelxt' | 'shelxs' | 'shelxd';
+  strategy: 'graphai' | 'gwen' | 'shelxt' | 'shelxs' | 'shelxd';
   small_method?: 'direct' | 'patterson';
   find_sites?: number;
   phasing_timeout_s?: number;
   graphai_model: '10-v1' | '20-v1-A' | '20-v1-B';
   graphai_cycles: number;
   graphai_random_starts: number;
+  gwen_max_shells?: number;
+  gwen_nuclei_finder?: 'auto' | 'patterson_fft' | 'shelxs_patt' | 'shelxd';
+  gwen_max_new_peaks_per_shell?: number;
   growth_engine: 'ledger_v1' | 'legacy';
   max_rounds: number;
   cross_validate_growth: boolean;

@@ -229,9 +229,24 @@ def classify_site_maturity(
     if not provisional:
         return frozenset(), frozenset(), {}
 
+    eligible_heights = [
+        float(peak.height)
+        for peak in density.features
+        if peak.category in {"first_shell_candidate", "light_shell_candidate"}
+        and math.isfinite(peak.height)
+        and peak.height > 0.0
+    ]
+    strongest_eligible = max(eligible_heights, default=0.0)
+    # Only genuinely strong unresolved bond-shell peaks (>= 0.80 e/A^3 and >= 25% of strongest
+    # capped at 6.0 e/A^3) should hold a provisional site immature; weak PLAN 80 ripples must not
+    # permanently deadlock newly grown sites as untyped carbon.
+    peak_block_floor = max(0.80, min(strongest_eligible, 6.0) * 0.25)
+
     edge_blocked_by_peak: set[str] = set()
     for peak in density.features:
         if peak.category not in {"first_shell_candidate", "light_shell_candidate"}:
+            continue
+        if not math.isfinite(peak.height) or peak.height < peak_block_floor:
             continue
         for contact in peak.contacts:
             if (
@@ -248,9 +263,22 @@ def classify_site_maturity(
         if atom.label not in provisional:
             continue
         u_val = displacement_value(model, atom)
-        has_valid_u = u_val is not None and 0.0 < u_val < policy.mature_u_max
         has_bond = bool(density.atom_bond_vectors.get(atom.label))
-        if has_valid_u and has_bond and atom.label not in edge_blocked_by_peak:
+        fb = density.atom_feedback.get(atom.label)
+        has_strong_on_atom = fb is not None and fb.max_on_atom_height >= 2.0
+        # A provisional C site whose U collapsed (<= 0.005) while bonded or carrying a strong
+        # positive on-atom peak is physically under-assigned in Z (e.g. N/O/P/S/Cl/metal placed
+        # as C); graduate it immediately so Block 4 can retype it instead of deadlocking into
+        # nonpositive-U demotion.
+        collapsed_heavier_site = (
+            u_val is not None
+            and u_val <= 0.005
+            and (has_bond or has_strong_on_atom)
+        )
+        has_valid_u = u_val is not None and 0.0 < u_val < policy.mature_u_max
+        if collapsed_heavier_site:
+            newly_confirmed.add(atom.label)
+        elif has_valid_u and has_bond and atom.label not in edge_blocked_by_peak:
             streak = int(prev_streaks.get(atom.label, 0)) + 1
             if streak >= policy.mature_confirmations:
                 newly_confirmed.add(atom.label)
@@ -608,72 +636,254 @@ def assign_atoms_only(
     final_overrides: dict[str, str] = {}
     feedback_notes: list[dict] = []
 
-    # Check if any mutable non-metal site exhibits collapsed/negative Uiso alongside either
-    # a strong on-atom positive residual peak (<0.5 A) or healthy positive-U bonded neighbors.
-    # A bonded site clamped to U <= 0 while its neighbors have ordinary U >= 0.010 A^2 is
-    # physically under-assigned in atomic number (e.g., S/P/Cl misassigned as C), which a
-    # geometry-only GNN can miss.
+    # Compute refined Uiso statistics (peer medians + bonded-neighbor medians) for universal
+    # X-ray scattering-power consistency checks. Only activates on genuinely refined models
+    # (non-uniform Uiso distribution) so unrefined/synthetic uniform-U fixtures stay untouched.
+    from statistics import median as _median
+    from crystalx_core.workflow.blocks.density_map import sym_periodic_distance
     from crystalx_core.workflow.blocks.peak_interpreter import max_non_h_valence
 
     u_by_label = {a.label: displacement_value(atoms_model, a) for a in atoms_model.atoms}
+    finite_non_h_us = [
+        u
+        for a in atoms_model.atoms
+        if atoms_model.element_of(a) != "H"
+        for u in (u_by_label.get(a.label),)
+        if u is not None and math.isfinite(u)
+    ]
+    has_refined_u = (
+        len({round(u, 4) for u in finite_non_h_us}) >= 3
+        or (len(finite_non_h_us) >= 2 and (max(finite_non_h_us) - min(finite_non_h_us)) >= 0.015)
+    )
+
+    healthy_all_us = [u for u in finite_non_h_us if 0.005 < u < 0.35]
+    model_u_median = float(_median(healthy_all_us)) if healthy_all_us else 0.05
+
+    peer_u_buckets: dict[str, list[float]] = {}
+    for a in atoms_model.atoms:
+        el_a = atoms_model.element_of(a)
+        u_a = u_by_label.get(a.label)
+        if el_a != "H" and u_a is not None and math.isfinite(u_a) and 0.005 < u_a < 0.35:
+            peer_u_buckets.setdefault(el_a, []).append(u_a)
+    peer_u_median: dict[str, float] = {
+        el_a: float(_median(vals))
+        for el_a, vals in peer_u_buckets.items()
+        if len(vals) >= 3
+    }
+
+    def _neighbor_u_median(site_key: str) -> float | None:
+        bonds_k = density.atom_bond_vectors.get(site_key, ())
+        nbr_vals = [
+            u_by_label.get(b.neighbor_site_id)
+            for b in bonds_k
+        ]
+        healthy = [u for u in nbr_vals if u is not None and math.isfinite(u) and 0.005 < u < 0.35]
+        return float(_median(healthy)) if healthy else None
+
+    _heavy_ligand_els = frozenset(("Cl", "Br", "I", "S", "P", "Se"))
+    has_declared_metal = any(e in METALS for e in candidate_elements)
+    heavy_ligand_atoms = [
+        (a.label, atoms_model.element_of(a), (float(a.x), float(a.y), float(a.z)), u_by_label.get(a.label))
+        for a in atoms_model.atoms
+        if atoms_model.element_of(a) in _heavy_ligand_els
+    ]
+    _hl_cell = None
+    _hl_ops = None
+    if has_declared_metal and heavy_ligand_atoms and atoms_model.header.cell is not None:
+        try:
+            import gemmi as _gemmi
+            from crystalx_core.refinement.adaptive import _symmetry_fractional
+            from crystalx_core.refinement.cycle import cell_values as _cell_values
+
+            _hl_cell = _cell_values(atoms_model.header.cell)
+            _hl_ops = _symmetry_fractional(atoms_model, _gemmi)
+        except Exception:
+            _hl_cell = None
+            _hl_ops = None
+
+    # Physics-first under-assigned rescue: catches sites whose Uiso collapsed (or sits far below
+    # bonded neighbors/peers alongside positive residual density), including misassigned metals
+    # (e.g., heavier halide/metal labeled as lighter metal) and dense-locked sites whose X-ray
+    # scattering power evidence is independent of the 32-neighbor GNN cutoff.
     rescued_under_assigned: dict[str, str] = {}
     for atom in atoms_model.atoms:
         key = atom.label
         current_elem = atoms_model.element_of(atom)
-        if key in locked_set or key in edge_provisional or current_elem == "H" or current_elem in METALS:
+        if key in locked_set or key in edge_provisional or current_elem == "H":
             continue
         u_val = u_by_label.get(key)
-        if u_val is None:
+        if u_val is None or not math.isfinite(u_val):
             continue
         fb = density.atom_feedback.get(key)
         bonds = density.atom_bond_vectors.get(key, ())
         degree = len(bonds)
         nbr_us = [u_by_label.get(b.neighbor_site_id) for b in bonds]
-        healthy_nbrs = [u for u in nbr_us if u is not None and 0.010 <= u <= 0.15]
-        has_on_atom_rescue = u_val <= 0.002 and fb is not None and fb.max_on_atom_height >= 2.5
-        has_negative_u_rescue = u_val <= 0.0 and degree >= 1 and len(healthy_nbrs) >= 1
-        if has_on_atom_rescue or has_negative_u_rescue:
+        healthy_nbrs = [u for u in nbr_us if u is not None and 0.010 <= u <= 0.25]
+        u_nbr = _neighbor_u_median(key)
+        u_peer = peer_u_median.get(current_elem)
+        has_on_atom_rescue = u_val <= 0.005 and fb is not None and fb.max_on_atom_height >= 2.0
+        has_negative_u_rescue = u_val <= 0.001 and degree >= 1 and len(healthy_nbrs) >= 1
+        # Detect metal-like coordination environment: either >=2 long bonds (>=1.85 A) OR a
+        # heavy-halide/chalcogenide/pnictogen contact at 2.20-2.95 A (beyond the 2.40 A organic
+        # non-metal bond cap, typical for M-I / M-Br / M-Cl / M-S / M-P like Zn-I at 2.52 A).
+        heavy_lig_us: list[float] = []
+        if (
+            _hl_cell is not None
+            and _hl_ops is not None
+            and current_elem not in METALS
+            and u_val <= 0.55 * model_u_median
+        ):
+            af = (float(atom.x), float(atom.y), float(atom.z))
+            for h_lbl, _h_el, h_frac, h_u in heavy_ligand_atoms:
+                if h_lbl == key:
+                    continue
+                d_hl = sym_periodic_distance(_hl_cell, _hl_ops, af, h_frac)
+                if 2.20 <= d_hl <= 2.95:
+                    if h_u is not None and math.isfinite(h_u) and 0.005 < h_u < 0.45:
+                        heavy_lig_us.append(h_u)
+        if heavy_lig_us and u_nbr is None:
+            u_nbr = float(_median(heavy_lig_us))
+        elif heavy_lig_us and u_nbr is not None:
+            u_nbr = max(u_nbr, float(_median(heavy_lig_us)))
+        has_metal_like_bonds = (
+            (degree >= 2 and sum(1 for b in bonds if b.distance_angstrom >= 1.85) >= 2)
+            or bool(heavy_lig_us)
+            or any(
+                b.neighbor_element in _heavy_ligand_els
+                and 2.20 <= b.distance_angstrom <= 2.95
+                for b in bonds
+            )
+        )
+        has_global_collapse_rescue = (
+            has_refined_u
+            and u_val <= max(0.015, 0.25 * model_u_median)
+            and (
+                (u_nbr is not None and u_val / u_nbr <= 0.35)
+                or (u_peer is not None and u_val / u_peer <= 0.30)
+            )
+            and ((fb is not None and fb.max_on_atom_height >= 1.5) or u_val <= max(0.005, 0.15 * model_u_median))
+        )
+        # Local neighbor-relative collapse rescue: catches mobile/peripheral misassigned metals
+        # (e.g. peripheral Zn modeled as O with U=0.05 bonded to I with U=0.34 -> ratio 0.15 <= 0.28).
+        has_local_neighbor_collapse_rescue = (
+            has_refined_u
+            and u_nbr is not None
+            and u_val / u_nbr <= 0.28
+            and u_val <= 0.55 * model_u_median
+            and (has_metal_like_bonds or (fb is not None and fb.max_on_atom_height >= 1.5))
+        )
+        if (
+            has_on_atom_rescue
+            or has_negative_u_rescue
+            or has_global_collapse_rescue
+            or has_local_neighbor_collapse_rescue
+        ):
             cur_z = ATOMIC_NUMBERS[current_elem]
-            heavier_nonmetals = sorted(
+            allow_metals_in_pool = (
+                (current_elem in METALS)
+                or (cur_z >= 15)
+                or (
+                    has_metal_like_bonds
+                    and (
+                        u_val <= max(0.010, 0.20 * model_u_median)
+                        or (u_nbr is not None and u_val / u_nbr <= 0.28 and u_val <= 0.55 * model_u_median)
+                    )
+                )
+            )
+            heavier_candidates = sorted(
                 (
                     e
                     for e in candidate_elements
-                    if e not in METALS and e != "H" and ATOMIC_NUMBERS[e] > cur_z
+                    if e != "H"
+                    and ATOMIC_NUMBERS[e] > cur_z
+                    and (allow_metals_in_pool or e not in METALS)
                 ),
                 key=lambda e: ATOMIC_NUMBERS[e],
             )
-            if heavier_nonmetals:
+            if heavier_candidates:
                 pred_row = by_id[key]
                 prob_by_el = {
                     symbols[p.atomic_number]: p.probability
                     for p in pred_row.topk
                     if p.atomic_number in symbols
                 }
-                valence_ok = [e for e in heavier_nonmetals if max_non_h_valence(e) >= degree]
-                pool = valence_ok or heavier_nonmetals
+                valence_ok = [e for e in heavier_candidates if max_non_h_valence(e) >= degree]
+                pool = valence_ok or heavier_candidates
+                # Prevent unverified +20e jumps from light atoms (e.g. undeclared Cl modeled as O
+                # jumping straight to I Z=53!) unless backed by massive on-atom residual (>=8 e/A^3),
+                # strong GNN agreement (>=0.30), or verified metal-like coordination geometry.
+                max_on_atom = fb.max_on_atom_height if fb is not None else 0.0
+                safe_pool = [
+                    e
+                    for e in pool
+                    if (ATOMIC_NUMBERS[e] - cur_z <= 20)
+                    or max_on_atom >= 8.0
+                    or prob_by_el.get(e, 0.0) >= 0.30
+                    or (cur_z >= 15)
+                    or (e in METALS and has_metal_like_bonds)
+                ]
+                if not safe_pool:
+                    continue
                 heavier_ranked = sorted(
-                    pool,
+                    safe_pool,
                     key=lambda e: (-prob_by_el.get(e, 0.0), ATOMIC_NUMBERS[e]),
                 )
-                period3_pool = [e for e in pool if ATOMIC_NUMBERS[e] >= 14]
+                # True period-3 nonmetals (Si=14, P=15, S=16, Cl=17) — never Br(35)/I(53)!
+                period3_pool = [e for e in safe_pool if 14 <= ATOMIC_NUMBERS[e] <= 18]
+                metal_pool = [e for e in safe_pool if e in METALS]
                 if prob_by_el.get(heavier_ranked[0], 0.0) >= 0.05:
                     rescued_under_assigned[key] = heavier_ranked[0]
-                elif (
-                    period3_pool
-                    and ((fb is not None and fb.max_on_atom_height >= 4.0) or u_val <= 0.0)
-                ):
-                    # Negative U or very strong on-atom residual: jump to the lightest valence-compatible
-                    # period-3+ nonmetal (e.g., Si/P/S) rather than a tiny C->N step.
+                elif has_metal_like_bonds and metal_pool and (u_nbr is not None and u_val / u_nbr <= 0.28):
+                    rescued_under_assigned[key] = metal_pool[0]
+                elif period3_pool and (max_on_atom >= 4.0 or u_val <= 0.002):
                     rescued_under_assigned[key] = period3_pool[0]
-                else:
-                    rescued_under_assigned[key] = pool[0]
+                elif ATOMIC_NUMBERS[safe_pool[0]] - cur_z <= 12 or has_metal_like_bonds:
+                    rescued_under_assigned[key] = safe_pool[0]
 
+    _werner_metals = frozenset(("Zn", "Cd", "Hg", "Cu", "Ni", "Co", "Fe", "Mn", "Ag", "Cr"))
+    _halogens = frozenset(("F", "Cl", "Br", "I"))
+    cand_set = set(candidate_elements)
+
+    def _clean_organic_bonds(site_key: str) -> list:
+        """Angle-deduplicated (>=75 deg) covalent organic bonds (1.18-1.72 A, non-metal Z<=17)."""
+        raw = [
+            b
+            for b in density.atom_bond_vectors.get(site_key, ())
+            if 1.18 <= b.distance_angstrom <= 1.72
+            and b.neighbor_element not in METALS
+            and ATOMIC_NUMBERS.get(b.neighbor_element, 6) <= 17
+        ]
+        raw.sort(key=lambda b: b.distance_angstrom)
+        kept = []
+        for b in raw:
+            bx, by, bz = b.vector_cart
+            bn = math.sqrt(bx * bx + by * by + bz * bz)
+            if bn <= 1e-9:
+                continue
+            ux, uy, uz = bx / bn, by / bn, bz / bn
+            dup = False
+            for kb, (kux, kuy, kuz) in kept:
+                dot = max(-1.0, min(1.0, ux * kux + uy * kuy + uz * kuz))
+                if math.degrees(math.acos(dot)) < 75.0:
+                    dup = True
+                    break
+            if not dup:
+                kept.append((b, (ux, uy, uz)))
+        return kept
+
+    physics_vetoed: list[dict] = []
+    chem_prior_vetoed: list[dict] = []
+    werner_donor_adjustments: list[dict] = []
     for atom in atoms_model.atoms:
         key = atom.label
         current_elem = atoms_model.element_of(atom)
         pred = by_id[key]
-        if key in locked_set or key in edge_provisional or key in dense_locked_sites or current_elem == "H":
+        if key in locked_set or key in edge_provisional or current_elem == "H":
             final_overrides[key] = current_elem
+            continue
+        if key in dense_locked_sites:
+            # Dense sites skip truncated GNN inference, but still allow physics-verified collapsed-U rescue.
+            final_overrides[key] = rescued_under_assigned.get(key, current_elem)
             continue
         if use_adaptive:
             chosen = proposal.overrides[key]
@@ -689,20 +899,240 @@ def assign_atoms_only(
         # Apply physical on-atom residual + collapsed-Uiso rescue when CrystalX kept the too-light element.
         if key in rescued_under_assigned and chosen == current_elem:
             chosen = rescued_under_assigned[key]
-        elif rescued_under_assigned and chosen != current_elem:
-            # While fixing a severely under-assigned site (negative U), avoid spurious large +Z jumps
-            # on neighboring sites that already have healthy Uiso (likely distorted by the misassigned neighbor).
-            u_val = displacement_value(atoms_model, atom)
-            if (
-                u_val is not None
-                and 0.010 <= u_val <= 0.080
-                and abs(ATOMIC_NUMBERS[chosen] - ATOMIC_NUMBERS[current_elem]) >= 6
-            ):
-                chosen = current_elem
+
+        # Universal scale-invariant X-ray scattering-power guard against large |delta_Z| >= 5 GNN
+        # hallucinations (works identically at 100 K small molecules and 300 K macromolecular cages):
+        # - Light (Z<=10) -> Heavy (Z>=15): requires genuinely depressed Uiso (<= 0.40*U_model or
+        #   <= 0.55*U_nbr or <= 0.025) or strong positive on-atom density (>= 2.0 e/A^3).
+        # - Heavy (Z>=15) -> Light (Z<=10): tiered over-assignment Uiso threshold (dz <= -15 requires
+        #   >= max(0.38, 2.8*U_model); moderate -15 < dz <= -5 requires >= max(0.28, 2.2*U_model))
+        #   AND elevated vs bonded neighbors & same-element peers so peripheral real heavy atoms
+        #   are never erroneously demoted to C/N/O.
+        # - Heavy (Z>=15) <-> Heavy (Z>=15) (e.g. Zn <-> I): only veto when Uiso actively contradicts
+        #   the proposed direction (e.g. upward jump when U > 1.35*U_nbr or downward drop when U < 0.75*U_nbr).
+        fb = density.atom_feedback.get(key)
+        u_val = u_by_label.get(key)
+        if (
+            has_refined_u
+            and chosen != current_elem
+            and key not in rescued_under_assigned
+            and u_val is not None
+            and math.isfinite(u_val)
+        ):
+            cur_z = ATOMIC_NUMBERS[current_elem]
+            new_z = ATOMIC_NUMBERS[chosen]
+            dz = new_z - cur_z
+            if abs(dz) >= 5:
+                u_nbr = _neighbor_u_median(key)
+                u_peer = peer_u_median.get(current_elem)
+                u_target_peer = peer_u_median.get(chosen)
+                both_heavy = cur_z >= 15 and new_z >= 15
+                if both_heavy:
+                    if dz > 0:
+                        # Heavy -> Heavier (e.g. Zn -> I): allow unless U is abnormally HIGH vs neighbors/target peers.
+                        contradicted = (
+                            (u_nbr is not None and u_val > 1.35 * u_nbr)
+                            or (u_target_peer is not None and u_val > 1.80 * u_target_peer)
+                            or u_val > max(0.28, 2.2 * model_u_median)
+                        )
+                        supported_by_density = not contradicted
+                    else:
+                        # Heavier -> Lighter heavy (e.g. I -> Zn): allow unless U is abnormally LOW vs neighbors.
+                        contradicted = (
+                            u_val <= 0.020
+                            or (u_nbr is not None and u_val < 0.75 * u_nbr)
+                            or (u_peer is not None and u_val < 0.70 * u_peer)
+                        )
+                        supported_by_density = not contradicted
+                elif dz >= 5:
+                    # Light -> Heavy (e.g. C/N/O -> S/Cl/Zn/Br/I): strict electron-density evidence required!
+                    supported_by_density = (
+                        u_val <= min(0.025, 0.50 * model_u_median)
+                        or u_val <= 0.40 * model_u_median
+                        or (u_nbr is not None and u_val / u_nbr <= 0.55)
+                        or (u_peer is not None and u_val / u_peer <= 0.45)
+                        or (fb is not None and fb.max_on_atom_height >= 2.0)
+                    )
+                else:
+                    # Heavy -> Light: tiered by |dz| since a >=15e misassignment explodes U dramatically.
+                    u_floor = max(0.38, 2.80 * model_u_median) if dz <= -15 else max(0.28, 2.20 * model_u_median)
+                    supported_by_density = (
+                        u_val >= u_floor
+                        and (u_nbr is None or u_val / u_nbr >= 1.85)
+                        and (u_peer is None or u_val / u_peer >= 1.85)
+                    )
+                if not supported_by_density:
+                    fallback_el = current_elem
+                    for alt in pred.topk:
+                        alt_sym = symbols.get(alt.atomic_number)
+                        if (
+                            alt_sym is not None
+                            and abs(alt.atomic_number - cur_z) <= 3
+                            and alt.probability >= policy.minimum_probability
+                        ):
+                            fallback_el = alt_sym
+                            break
+                    physics_vetoed.append(
+                        {
+                            "site_id": key,
+                            "current_element": current_elem,
+                            "vetoed_element": chosen,
+                            "fallback_element": fallback_el,
+                            "u_iso": round(float(u_val), 5),
+                            "u_nbr_median": round(float(u_nbr), 5) if u_nbr is not None else None,
+                            "u_peer_median": round(float(u_peer), 5) if u_peer is not None else None,
+                            "delta_z": dz,
+                        }
+                    )
+                    chosen = fallback_el
+
+        # General Chemical-Prior Guard 1: Organic Covalent Valence Check (angle-deduplicated bonds).
+        # Prevents chemically impossible assignments such as 3- or 4-coordinate organic O,
+        # 2+-coordinate covalent organic halogens, or planar/aromatic 4-coordinate N.
+        org_bonds = _clean_organic_bonds(key)
+        n_org = len(org_bonds)
+        valence_violated = False
+        valence_reason = ""
+        if chosen == "O" and n_org >= 3:
+            valence_violated = True
+            valence_reason = f"oxygen_organic_degree_{n_org}"
+        elif chosen in _halogens and n_org >= 2:
+            valence_violated = True
+            valence_reason = f"halogen_organic_degree_{n_org}"
+        elif chosen == "N" and (n_org >= 5 or (n_org == 4 and any(b.distance_angstrom < 1.40 for b, _ in org_bonds))):
+            valence_violated = True
+            valence_reason = f"nitrogen_organic_degree_{n_org}"
+
+        if valence_violated:
+            val_fallback = None
+            for alt in pred.topk:
+                alt_sym = symbols.get(alt.atomic_number)
+                if alt_sym is None or alt_sym == chosen or alt_sym not in cand_set:
+                    continue
+                if alt_sym == "O" and n_org >= 3:
+                    continue
+                if alt_sym in _halogens and n_org >= 2:
+                    continue
+                if alt_sym == "N" and n_org >= 4:
+                    continue
+                if ATOMIC_NUMBERS[alt_sym] <= 10:
+                    val_fallback = alt_sym
+                    break
+            if val_fallback is None:
+                if "C" in cand_set:
+                    val_fallback = "C"
+                elif "N" in cand_set and n_org <= 3:
+                    val_fallback = "N"
+                else:
+                    val_fallback = current_elem
+            chem_prior_vetoed.append(
+                {
+                    "site_id": key,
+                    "current_element": current_elem,
+                    "vetoed_element": chosen,
+                    "fallback_element": val_fallback,
+                    "reason": valence_reason,
+                    "organic_degree": n_org,
+                }
+            )
+            chosen = val_fallback
+
+        # General Chemical-Prior Guard 2: Werner Metal Coordination-Donor sp2 Ring Prior.
+        # For planar eta1-sp2 aromatic/imine donors (e.g. pyridine/pyrazine N) coordinated to a
+        # Werner metal (Zn/Cd/Cu/Ni/Co/Fe/Mn/Ag/Cr) at 1.80-2.42 A with exact organic degree 2
+        # (106-132 deg, exterior bisector aligned with M-X), combine coordination geometry with
+        # local Uiso ratio against the two bonded organic neighbors so true pyridine N is never
+        # flipped to carbanion C or trigonal-planar oxonium O+ while genuine organometallic M-Ph
+        # carbanions stay C.
+        if (
+            has_refined_u
+            and "N" in cand_set
+            and n_org == 2
+            and chosen in {"C", "O"}
+            and current_elem in {"C", "N", "O"}
+            and u_val is not None
+            and math.isfinite(u_val)
+        ):
+            m_bonds_w = [
+                b
+                for b in density.atom_bond_vectors.get(key, ())
+                if b.neighbor_element in _werner_metals and 1.80 <= b.distance_angstrom <= 2.42
+            ]
+            if m_bonds_w:
+                (b1, u1), (b2, u2) = org_bonds[0], org_bonds[1]
+                if 1.18 <= b1.distance_angstrom <= 1.58 and 1.18 <= b2.distance_angstrom <= 1.58:
+                    dot12 = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2]))
+                    ang12 = math.degrees(math.acos(dot12))
+                    bx, by, bz = -(u1[0] + u2[0]), -(u1[1] + u2[1]), -(u1[2] + u2[2])
+                    bn = math.sqrt(bx * bx + by * by + bz * bz)
+                    if 106.0 <= ang12 <= 132.0 and bn > 0.2:
+                        bx, by, bz = bx / bn, by / bn, bz / bn
+                        mb = min(m_bonds_w, key=lambda b: b.distance_angstrom)
+                        mx, my, mz = mb.vector_cart
+                        mn = math.sqrt(mx * mx + my * my + mz * mz)
+                        if mn > 1e-9:
+                            mdot = max(-1.0, min(1.0, (mx * bx + my * by + mz * bz) / mn))
+                            m_ang = math.degrees(math.acos(mdot))
+                            if m_ang <= 34.0:
+                                org_us = [
+                                    u_by_label.get(b.neighbor_site_id)
+                                    for b, _ in org_bonds
+                                ]
+                                healthy_org_us = [
+                                    u for u in org_us if u is not None and math.isfinite(u) and 0.005 < u < 0.35
+                                ]
+                                u_org_nbr = float(_median(healthy_org_us)) if healthy_org_us else None
+                                if current_elem == "N" and chosen == "C" and (u_org_nbr is None or u_val <= 1.25 * u_org_nbr):
+                                    chosen = "N"
+                                    werner_donor_adjustments.append(
+                                        {
+                                            "site_id": key,
+                                            "action": "protected_werner_sp2_N_vs_C",
+                                            "metal": mb.neighbor_site_id,
+                                            "metal_dist_a": round(mb.distance_angstrom, 3),
+                                            "u_iso": round(float(u_val), 5),
+                                            "u_org_nbr": round(float(u_org_nbr), 5) if u_org_nbr is not None else None,
+                                        }
+                                    )
+                                elif current_elem == "N" and chosen == "O" and (u_org_nbr is None or u_val >= 0.72 * u_org_nbr):
+                                    chosen = "N"
+                                    werner_donor_adjustments.append(
+                                        {
+                                            "site_id": key,
+                                            "action": "protected_werner_sp2_N_vs_O",
+                                            "metal": mb.neighbor_site_id,
+                                            "metal_dist_a": round(mb.distance_angstrom, 3),
+                                            "u_iso": round(float(u_val), 5),
+                                            "u_org_nbr": round(float(u_org_nbr), 5) if u_org_nbr is not None else None,
+                                        }
+                                    )
+                                elif current_elem == "C" and chosen == "C" and u_org_nbr is not None and u_val <= 0.85 * u_org_nbr:
+                                    chosen = "N"
+                                    werner_donor_adjustments.append(
+                                        {
+                                            "site_id": key,
+                                            "action": "upgraded_werner_sp2_C_to_N",
+                                            "metal": mb.neighbor_site_id,
+                                            "metal_dist_a": round(mb.distance_angstrom, 3),
+                                            "u_iso": round(float(u_val), 5),
+                                            "u_org_nbr": round(float(u_org_nbr), 5),
+                                        }
+                                    )
+                                elif current_elem == "O" and chosen == "O" and u_org_nbr is not None and u_val >= 1.20 * u_org_nbr:
+                                    chosen = "N"
+                                    werner_donor_adjustments.append(
+                                        {
+                                            "site_id": key,
+                                            "action": "corrected_werner_sp2_O_to_N",
+                                            "metal": mb.neighbor_site_id,
+                                            "metal_dist_a": round(mb.distance_angstrom, 3),
+                                            "u_iso": round(float(u_val), 5),
+                                            "u_org_nbr": round(float(u_org_nbr), 5),
+                                        }
+                                    )
 
         # Attach Block 2 on-atom residual evidence (<0.5 A) to audit; when U checks
         # are active and a strong on-atom positive peak exists, surface heavier runner-up.
-        fb = density.atom_feedback.get(key)
         if fb is not None:
             heavier = [
                 {"element": symbols[p.atomic_number], "probability": p.probability}
@@ -736,6 +1166,13 @@ def assign_atoms_only(
         "newly_confirmed_site_ids": sorted(newly_confirmed),
         "maturity_streaks": dict(next_maturity_streaks),
         "on_atom_feedback_notes": feedback_notes,
+        "physics_vetoed_count": len(physics_vetoed),
+        "physics_vetoed_samples": physics_vetoed[:20],
+        "chem_prior_vetoed_count": len(chem_prior_vetoed),
+        "chem_prior_vetoed_samples": chem_prior_vetoed[:20],
+        "werner_donor_adjustments_count": len(werner_donor_adjustments),
+        "werner_donor_adjustments_samples": werner_donor_adjustments[:20],
+        "rescued_under_assigned_count": len(rescued_under_assigned),
         "orbit_multiplicities": provenance.get("retained_orbit_multiplicities"),
         "fixed_occupancy_cell_total": provenance.get("fixed_occupancy_cell_total"),
     }

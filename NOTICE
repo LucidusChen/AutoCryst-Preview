@@ -1,51 +1,15 @@
-AutoCryst (preview) — Attribution & Legal Notice
+AutoCryst (preview) — notice
 
-1. Upstream CrystalX (Not Redistributed Here)
-   This project builds on and interoperates with pretrained heavy-atom and
-   hydrogen-count checkpoints and audited inference definitions from upstream
-   CrystalX:
-     - Paper: Zheng et al., J. Am. Chem. Soc. 2026, DOI: 10.1021/jacs.5c21832
-     - Upstream repository: https://github.com/InternScience/CrystalX
-     - Pretrained checkpoints: https://huggingface.co/Kaipengm2/CrystalX
-   Neither upstream CrystalX source code nor model weights are bundled or
-   redistributed in this repository. The adapter in
-   `crystalx_engine_apple_silicon/` is an independent clean-room CPU/MPS loader
-   that verifies SHA-256 digests of user-fetched upstream files at runtime
-   (installed locally via `crystalx setup` or `$CRYSTALX_INFERENCE_REPO`).
+This project builds on CrystalX (Zheng et al., J. Am. Chem. Soc. 2026, doi:10.1021/jacs.5c21832;
+upstream code at https://github.com/InternScience/CrystalX).
 
-2. MIT GraPhAI-v1 Neural Direct Phasing
-   The pure-PyTorch CPU/MPS neural phasing engine in
-   `crystalx_core/src/crystalx_core/app/graphai_phasing.py` implements the
-   GraPhAI-v1 architecture for centrosymmetric crystal structure phasing:
-     - Upstream: https://github.com/Project-Lonsdale/GraPhAI-v1 (MIT License)
-     - D. M. Melgalvis & T. Rekis (2026), "GraPhAI: Neural networks for
-       solving centrosymmetric crystal structures"
-     - Incorporates MLP-Mixer blocks from PhAI (Larsen et al., Science 2024)
-   GraPhAI checkpoints (`10-v1.pt`, `20-v1-A.pt`, `20-v1-B.pt`) are never
-   committed to git and are downloaded directly by the user with SHA-256
-   verification into `~/.cache/crystalx/graphai/`.
+This public repository contains only this project's own code: the workflow engine, the Web GUI,
+the Apple silicon runtime adapter, tool discovery and the frontend bridge. It does NOT contain:
 
-3. Public Crystallography Open Database (COD) Benchmark Inputs
-   Metadata-only `.ins` and reflection `.hkl` inputs under
-   `examples/public_cod/` are derived from public domain (CC0 1.0) entries in
-   the Crystallography Open Database (https://www.crystallography.net/cod/):
-     - COD 1565985
-     - COD 1560235
-     - COD 1565987
-   See `examples/public_cod/ATTRIBUTION.md` for details.
+  - the upstream CrystalX source code or its model weights; obtain them from the upstream
+    project;
+  - SHELX, PLATON or any other crystallographic executable;
+  - experimental data, results, papers or manuals.
 
-4. External Crystallographic Software (Not Bundled)
-   SHELX (`SHELXT`, `SHELXL`, `SHELXS`, `SHELXD`, `SHELXE`; G. M. Sheldrick)
-   and PLATON (A. L. Spek) are separately licensed third-party programs. This
-   repository never bundles, compiles, or redistributes them; it only discovers
-   and invokes the user's own legally installed local binaries.
-
-5. Optional Scientific Libraries
-   - gemmi (MPL-2.0): crystallographic space-group closure and 3D FFT maps.
-   - PyTorch (BSD-3-Clause), NumPy, SciPy, FastAPI, React, Three.js.
-
-6. Independent Project Disclaimer
-   The upstream authors have not reviewed or endorsed this project, and nothing
-   here grants rights to upstream code or weights. Automated refinement results
-   are explicitly marked `scientifically_validated: false` until reviewed by a
-   crystallographer and verified with checkCIF.
+The upstream authors have not reviewed or endorsed this project, and nothing here grants
+rights to upstream code or weights.

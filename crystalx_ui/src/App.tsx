@@ -200,6 +200,32 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleApplyComposition = async (
+    elements: string[],
+    enantiopure: boolean | null,
+    aminoHand: 'L' | 'D' | ''
+  ) => {
+    if (!project) return;
+    setBusy(true);
+    try {
+      const diag = await api.applyComposition(project.project_id, {
+        declared_elements: elements,
+        enantiopure,
+        amino_acid_hand: aminoHand || null,
+      });
+      setProject(diag);
+      notify(
+        diag.gwen_suitable
+          ? `Updated SFAC (${diag.sfac.join(' ')}) — GWEN Ready (${((diag.gwen_heavy_share ?? 0) * 100).toFixed(1)}% heavy)`
+          : `Updated SFAC (${diag.sfac.join(' ')})`
+      );
+    } catch (e) {
+      notify(String(e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleLaunchRun = async (payload: CreateRunPayload) => {
     setBusy(true);
     setPlatonResult(null);
@@ -468,6 +494,7 @@ export const App: React.FC = () => {
           onLoadDemo={handleLoadDemo}
           onPriorChange={handlePriorChange}
           onApplySubgroup={handleApplySubgroup}
+          onApplyComposition={handleApplyComposition}
           onLaunchRun={handleLaunchRun}
           onCancelRun={handleCancelRun}
           onSelectRun={handleSelectRun}
@@ -476,6 +503,10 @@ export const App: React.FC = () => {
           onRunFinishing={() => handleEdit({ action: 'finishing', cycles: 12, place_hydrogens: true })}
           onRunPlaton={handleRunPlaton}
           onJumpToAtoms={handleJumpToAtoms}
+          onFocusCart={(c) => {
+            setFocusCart([...c]);
+            if (densityMapType === 'off') setDensityMapType('fofc');
+          }}
         />
 
         <section className="viewport-col">

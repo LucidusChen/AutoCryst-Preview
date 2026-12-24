@@ -54,6 +54,7 @@ class InitialStrategy(str, Enum):
     PROTEIN_CDE = "protein_cde"
     SMALL_MOLECULE = "small_molecule"
     GRAPHAI = "graphai"
+    GWEN = "gwen"
 
 
 def _strict(data: Any, keys: set[str], required: set[str] = frozenset()) -> dict:
@@ -153,6 +154,10 @@ class InitialRouteConfig:
     graphai_random_starts: int = 4
     graphai_device: str = "auto"
     graphai_weights_path: str | None = None
+    gwen_max_shells: int = 12
+    gwen_nuclei_finder: str = "auto"
+    gwen_min_heavy_share: float = 0.15
+    gwen_max_new_peaks_per_shell: int = 24
 
     def __post_init__(self):
         object.__setattr__(self, "strategy", InitialStrategy(self.strategy))
@@ -176,6 +181,14 @@ class InitialRouteConfig:
             raise RouteConfigError("graphai_random_starts must be an integer in [0, 32]")
         if self.graphai_device not in {"auto", "cpu", "mps", "cuda"}:
             raise RouteConfigError("invalid graphai_device")
+        if type(self.gwen_max_shells) is not int or not 0 <= self.gwen_max_shells <= 24:
+            raise RouteConfigError("gwen_max_shells must be an integer in [0, 24]")
+        if self.gwen_nuclei_finder not in {"auto", "patterson_fft", "shelxs_patt", "shelxd"}:
+            raise RouteConfigError("invalid gwen_nuclei_finder")
+        if not (isinstance(self.gwen_min_heavy_share, (int, float)) and 0.0 <= float(self.gwen_min_heavy_share) <= 1.0):
+            raise RouteConfigError("gwen_min_heavy_share must lie in [0, 1]")
+        if type(self.gwen_max_new_peaks_per_shell) is not int or not 1 <= self.gwen_max_new_peaks_per_shell <= 120:
+            raise RouteConfigError("gwen_max_new_peaks_per_shell must be an integer in [1, 120]")
 
     def to_dict(self):
         return {**asdict(self), "strategy": self.strategy.value,
@@ -339,6 +352,28 @@ def plan_initial_route(config: InitialRouteConfig, *, ins_path: Path, hkl_path: 
         if not blockers:
             prepared = ins_path.read_text(encoding="utf-8")
         warnings.append("graphai_v1_neural_phasing_centrosymmetric_backup_engine")
+    elif config.strategy is InitialStrategy.GWEN:
+        from crystalx_core.app.gwen_phasing import assess_gwen_suitability
+
+        if header.latt is None:
+            blockers.append("fixed_space_group_instructions_missing")
+        if not header.sfac or not header.unit or len(header.sfac) != len(header.unit):
+            blockers.append("declared_cell_contents_missing")
+        if header.hklf_format != 4:
+            blockers.append("gwen_requires_hklf4")
+        if not blockers:
+            suit = assess_gwen_suitability(
+                header.sfac,
+                header.unit,
+                latt=header.latt,
+                symm=header.symm,
+                min_heavy_share=config.gwen_min_heavy_share,
+            )
+            if not suit["suitable"]:
+                blockers.append(f"gwen_unsuitable:{suit['reason']}")
+            else:
+                prepared = ins_path.read_text(encoding="utf-8")
+        warnings.append("gwen_heavy_atom_nuclei_guided_weighted_expansion")
     else:
         protein = config.protein
         if protein is None:
@@ -539,6 +574,67 @@ def execute_initial_route(plan: InitialRoutePlan, *, toolchain: Toolchain,
             "INITIAL_MODEL_READY",
             seed=g_out.seed_path,
             paired=g_out.paired_hkl_path,
+            fmt="shelx",
+            evidence=evidence,
+        )
+    if config.strategy is InitialStrategy.GWEN:
+        from crystalx_core.app.gwen_phasing import GWENConfig, run_gwen_initial_solution
+        from crystalx_core.workflow.reconstruction import ReconstructionBlocked
+
+        raw_shelxl = toolchain.adapter(ToolKind.SHELXL)
+        shelxl_ad = (
+            ExternalToolAdapter(raw_shelxl.resolution, runner=raw_shelxl.runner, strict_regular_files=True)
+            if raw_shelxl is not None
+            else None
+        )
+        raw_shelxs = toolchain.adapter(ToolKind.SHELXS)
+        shelxs_ad = (
+            ExternalToolAdapter(raw_shelxs.resolution, runner=raw_shelxs.runner, strict_regular_files=True)
+            if raw_shelxs is not None
+            else None
+        )
+        raw_shelxd = toolchain.adapter(ToolKind.SHELXD)
+        shelxd_ad = (
+            ExternalToolAdapter(raw_shelxd.resolution, runner=raw_shelxd.runner, strict_regular_files=True)
+            if raw_shelxd is not None
+            else None
+        )
+        gwen_cfg = GWENConfig(
+            nuclei_finder=config.gwen_nuclei_finder,
+            max_shells=config.gwen_max_shells,
+            min_heavy_share=config.gwen_min_heavy_share,
+            find_sites=config.find_sites,
+            max_new_peaks_per_shell=config.gwen_max_new_peaks_per_shell,
+            trial_timeout_s=min(config.timeout_s, 180.0),
+        )
+        try:
+            gwen_out = run_gwen_initial_solution(
+                ins_path=work / (stem + ".ins"),
+                hkl_path=work / (stem + ".hkl"),
+                work_dir=work / "gwen",
+                shelxl_adapter=shelxl_ad,
+                shelxs_adapter=shelxs_ad,
+                shelxd_adapter=shelxd_ad,
+                config=gwen_cfg,
+                cancel=cancel,
+            )
+        except ReconstructionBlocked as exc:
+            return result("BLOCKED", blockers=(str(exc),))
+        except Exception as exc:
+            return result("FAILED", blockers=(f"gwen_failed:{type(exc).__name__}:{exc}",))
+        evidence = {
+            **gwen_out.to_dict(),
+            "source": f"GWEN({gwen_out.nuclei_finder_used})",
+            "paired_reflections_source": "documented_same_setting_input_HKL",
+            "original_reflections_preserved": sha256_file(gwen_out.paired_hkl_path) == dict(plan.input_hashes)["hkl"],
+            "n_atoms": gwen_out.final_atom_count,
+            "n_peaks": gwen_out.trailing_q_peak_count,
+            "element_assignments_are_provisional": True,
+        }
+        return result(
+            "INITIAL_MODEL_READY",
+            seed=gwen_out.seed_path,
+            paired=gwen_out.paired_hkl_path,
             fmt="shelx",
             evidence=evidence,
         )

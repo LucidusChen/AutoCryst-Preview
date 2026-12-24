@@ -115,10 +115,10 @@ class ReconstructionRequest:
             raise ValueError("ledger_v1 growth engine requires heavy_preparation='current_loop'")
         if self.heavy_preparation=="crystalx_published_v1" and self.mode is not RunMode.REAL:
             raise ValueError("published hydrogen route requires real weighted inference")
-        if self.cycle.cross_validate_growth and (self.route.strategy.value not in ("small_molecule","shelxt","graphai")
+        if self.cycle.cross_validate_growth and (self.route.strategy.value not in ("small_molecule","shelxt","graphai","gwen")
                 or (self.route.strategy.value=="small_molecule" and self.route.small_solver!="shelxs") or self.heavy_preparation != "current_loop"
                 or self.cycle.texp_enabled or self.engine == "cctbx_native"):
-            raise ValueError("prospective free-set scoring requires same-setting SHELXT, SHELXS, or GraPhAI and the SHELXL loop")
+            raise ValueError("prospective free-set scoring requires same-setting SHELXT, SHELXS, GraPhAI, or GWEN and the SHELXL loop")
         if self.cycle.texp_enabled:
             source_ok=(self.route.strategy.value=="shelxt" or
                 self.route.strategy.value=="small_molecule" and self.route.small_solver=="shelxs"
@@ -656,13 +656,16 @@ class ReconstructionBackendService:
                 )
                 baseline_method = "cgls" if request.cycle.early_cgls_rounds > 0 else request.cycle.refinement_method
                 hkl_sha = sha256_file(hkl_for_cycle)
-                seed_basis = setting_key(
-                    checked_res(model_path, allow_anisotropic=request.cycle.anisotropic_metals),
-                    hkl_sha,
+                seed_model_for_plan = checked_res(model_path, allow_anisotropic=request.cycle.anisotropic_metals)
+                seed_basis = setting_key(seed_model_for_plan, hkl_sha)
+                baseline_plan_peaks = (
+                    max(request.cycle.plan_peaks, min(80, max(20, len(seed_model_for_plan.atoms) // 4)))
+                    if request.cycle.auto_scale_plan_peaks
+                    else request.cycle.plan_peaks
                 )
                 baseline_spec = RefinementSpec(
                     cycles=request.cycle.shelxl_cycles,
-                    plan_peaks=request.cycle.plan_peaks,
+                    plan_peaks=baseline_plan_peaks,
                     fourier_map=request.cycle.fourier_map,
                     method=baseline_method,
                     isotropic=True,
@@ -817,32 +820,58 @@ class ReconstructionBackendService:
                         allow_hydrogen_skip_if_weights_missing=True,
                     )
                     enantiopure_flag, _ = prior_obj.is_enantiopure()
-                    finished_result, finished_stage = run_finishing_stage(
-                        heavy_model_path=cycle_state.result.model_path,
-                        hkl=finishing_hkl,
-                        adapter=adapter,
-                        repository=self.repository,
-                        workspace=workspace,
-                        policy=fin_policy,
-                        device_str=request.device,
-                        trial_timeout_s=request.cycle.trial_timeout_s,
-                        cancel=cancel,
-                        deadline=started + request.cycle.max_wall_seconds,
-                        clock=self.clock,
-                        checkpoint=checkpoint,
-                        progress=lambda _t, _r: None,
-                        platon_adapter=platon_ad,
-                        enantiopure=enantiopure_flag,
-                        has_unmerged_friedel_pairs=has_unmerged_friedel_pairs,
-                    )
-                    cycle_state.result = finished_result
-                    cycle_state.model_path = finished_result.model_path
-                    cycle_state.tool_calls += int(finished_stage.get("shelxl_calls", 0))
-                    cycle_state.inference_calls += int(finished_stage.get("inference_calls", 0))
-                    summary["finishing_stage"] = finished_stage
-                    summary["tool_calls"] = cycle_state.tool_calls
-                    summary["inference_calls"] = cycle_state.inference_calls
-                    summary["completion_checklist"] = finished_stage.get("completion_checklist")
+                    pre_finishing_result = cycle_state.result
+                    if pre_finishing_result.r1 is not None and pre_finishing_result.r1 > 0.18:
+                        summary["finishing_stage"] = {
+                            "enabled": True,
+                            "skipped": True,
+                            "reason": "model_r1_above_finishing_readiness_threshold",
+                            "pre_finishing_r1": pre_finishing_result.r1,
+                        }
+                    else:
+                        try:
+                            finished_result, finished_stage = run_finishing_stage(
+                                heavy_model_path=pre_finishing_result.model_path,
+                                hkl=finishing_hkl,
+                                adapter=adapter,
+                                repository=self.repository,
+                                workspace=workspace,
+                                policy=fin_policy,
+                                device_str=request.device,
+                                trial_timeout_s=request.cycle.trial_timeout_s,
+                                cancel=cancel,
+                                deadline=started + request.cycle.max_wall_seconds,
+                                clock=self.clock,
+                                checkpoint=checkpoint,
+                                progress=lambda _t, _r: None,
+                                platon_adapter=platon_ad,
+                                enantiopure=enantiopure_flag,
+                                has_unmerged_friedel_pairs=has_unmerged_friedel_pairs,
+                            )
+                            if (
+                                finished_result.r1 is not None
+                                and pre_finishing_result.r1 is not None
+                                and finished_result.r1 > pre_finishing_result.r1 + 0.03
+                            ):
+                                finished_stage["rolled_back_r1_degradation"] = True
+                                finished_stage["pre_finishing_r1"] = pre_finishing_result.r1
+                                finished_stage["finishing_r1"] = finished_result.r1
+                            else:
+                                cycle_state.result = finished_result
+                                cycle_state.model_path = finished_result.model_path
+                            cycle_state.tool_calls += int(finished_stage.get("shelxl_calls", 0))
+                            cycle_state.inference_calls += int(finished_stage.get("inference_calls", 0))
+                            summary["finishing_stage"] = finished_stage
+                            summary["tool_calls"] = cycle_state.tool_calls
+                            summary["inference_calls"] = cycle_state.inference_calls
+                            summary["completion_checklist"] = finished_stage.get("completion_checklist")
+                        except Exception as fin_exc:
+                            summary["finishing_stage"] = {
+                                "enabled": True,
+                                "skipped": False,
+                                "failed_preserved_isotropic": True,
+                                "error": f"{type(fin_exc).__name__}: {fin_exc}",
+                            }
                 if cycle_state.result.method == "cgls" or cycle_state.result.fourier_map!=2:
                     reason = ("cgls_native_cif_requires_recorded_nonzero_ls_refinement" if cycle_state.result.method=="cgls" else
                         "non_difference_map_native_cif_requires_recorded_fmap2_refinement")

@@ -699,20 +699,31 @@ def compute_electron_density_grid(
             f_calc_list = [f_calc_list[i] for i in order]
             phi_deg_list = [phi_deg_list[i] for i in order]
 
-    # 2. If phases are not in .fcf (LIST 4 or .hkl), compute exact F_c + phi_c from .res via gemmi!
+    # 2. If phases are not in .fcf (LIST 4 or .hkl), compute exact symmetry-expanded F_c + phi_c via gemmi!
+    ops_sym = expand_space_group(header.latt, header.symm) if header.latt is not None else ()
+    op_mats = [_apply_symop_matrix(op) for op in ops_sym] if ops_sym else [(np.eye(3), np.zeros(3))]
     if not has_direct_phase:
         st = gemmi.SmallStructure()
         st.cell = g_cell
-        st.spacegroup_hm = sg.hm
+        st.spacegroup_hm = "P 1"
+        m_inv_norms = np.linalg.norm(np.linalg.inv(m), axis=1)
         for atom in model.atoms:
-            site = gemmi.SmallStructure.Site()
-            site.label = atom.label
-            site.element = gemmi.Element(model.element_of(atom).strip().capitalize())
-            site.fract = gemmi.Fractional(float(atom.x), float(atom.y), float(atom.z))
-            site.occ = max(0.01, min(1.0, float(atom.occupancy)))
-            u_eq, _ = compute_ortep_ellipsoid(atom.u_values, m, np.linalg.norm(np.linalg.inv(m), axis=1))
-            site.u_iso = max(0.005, min(0.5, float(u_eq)))
-            st.sites.append(site)
+            el_obj = gemmi.Element(model.element_of(atom).strip().capitalize())
+            f0 = np.array([float(atom.x), float(atom.y), float(atom.z)], dtype=np.float64)
+            occ_val = float(atom.occupancy_code)
+            occ = occ_val - 10.0 if occ_val > 5.0 else (abs(occ_val) if occ_val != 0 else 1.0)
+            occ = max(0.005, min(1.0, occ))
+            u_eq, _ = compute_ortep_ellipsoid(atom.u_values, m, m_inv_norms)
+            u_iso = max(0.005, min(0.5, float(u_eq)))
+            for idx_op, (rot, trans) in enumerate(op_mats):
+                fi = rot @ f0 + trans
+                site = gemmi.SmallStructure.Site()
+                site.label = f"{atom.label}_{idx_op}"
+                site.element = el_obj
+                site.fract = gemmi.Fractional(float(fi[0]), float(fi[1]), float(fi[2]))
+                site.occ = occ
+                site.u_iso = u_iso
+                st.sites.append(site)
         calc = gemmi.StructureFactorCalculatorX(st.cell)
         fc_complex = [calc.calculate_sf_from_small_structure(st, hkl) for hkl in hkls]
         f_calc_arr = np.array([abs(z) for z in fc_complex], dtype=np.float64)
@@ -733,22 +744,18 @@ def compute_electron_density_grid(
         amp = 2.0 * f_obs_scaled - f_calc_arr
 
     # 3. Choose compact FFT grid (<= max_dim per axis, compatible with SG symmetries)
-    # Use gemmi's FPhiGrid + transform_f_phi_grid_to_map for exact crystallographic symmetry!
     h_max = max(abs(h) for h, _, _ in hkls)
     k_max = max(abs(k) for _, k, _ in hkls)
     l_max = max(abs(l) for _, _, l in hkls)
     nx = min(max_dim, max(24, min(max_dim, 2 * h_max + 2)))
     ny = min(max_dim, max(24, min(max_dim, 2 * k_max + 2)))
     nz = min(max_dim, max(24, min(max_dim, 2 * l_max + 2)))
-    # Ensure grid dimensions are even/multiples of 4 for clean 2_1/c, 4_1, etc. symmetry
     nx = int(min(max_dim, max(24, ((nx + 3) // 4) * 4)))
     ny = int(min(max_dim, max(24, ((ny + 3) // 4) * 4)))
     nz = int(min(max_dim, max(24, ((nz + 3) // 4) * 4)))
 
     # Assemble full P1 reciprocal grid by expanding all space-group symmetry ops + Friedel mates
     f_grid = np.zeros((nx, ny, nz), dtype=np.complex64)
-    ops = expand_space_group(header.latt, header.symm) if header.latt is not None else ()
-    op_mats = [_apply_symop_matrix(op) for op in ops] if ops else [(np.eye(3), np.zeros(3))]
     half_x, half_y, half_z = nx // 2, ny // 2, nz // 2
 
     for (h, k, l), a_val, phi in zip(hkls, amp, phi_rad_arr):
@@ -757,7 +764,6 @@ def compute_electron_density_grid(
         h_vec = np.array([h, k, l], dtype=np.float64)
         base_sf = a_val * complex(math.cos(phi), math.sin(phi))
         for rot, trans in op_mats:
-            # F(h R) = F(h) * exp(-2 pi i h . t)
             hr = np.rint(h_vec @ rot).astype(int)
             phase_shift = -2.0 * math.pi * float(np.dot(h_vec, trans))
             sf_rot = base_sf * complex(math.cos(phase_shift), math.sin(phase_shift))
@@ -766,8 +772,8 @@ def compute_electron_density_grid(
                 if abs(hh) < half_x and abs(kk) < half_y and abs(ll) < half_z:
                     f_grid[hh % nx, kk % ny, ll % nz] = sf_val
 
-    # Inverse FFT -> rho(x, y, z) in e/A^3 (scaled by 1/V)
-    rho = np.fft.ifftn(f_grid).real.astype(np.float32) * float(nx * ny * nz / max(volume, 1.0))
+    # Crystallographic Fourier synthesis rho(x) = (1/V) sum_h F(h) exp(-2pi i h.x)
+    rho = (np.fft.fftn(f_grid).real / max(volume, 1.0)).astype(np.float32)
     mean = float(np.mean(rho))
     sigma = float(np.std(rho))
     if sigma < 1e-8:
